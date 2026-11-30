@@ -57,9 +57,10 @@ logger = logging.getLogger(__name__)
 LIVE_REPO = Path(OPENCLAW_HOME) / "rmp"
 BUNDLES_DIR = CODE_ROOT / "bundles"
 CODE_RELOAD_LOCK = Path("/run/rmp-code-reload.lock")
-# The host canary lock, which ops/canary.sh and ops/canary_slack_memory.sh hold while their task runs. The forward switch
-# holds it from right before the final idle count until the units started, so no canary task runs across the switch;
-# it waits for it as long as an hourly canary that started before the deploy took the code-reload lock polls its task.
+# The host canary lock, which ops/canary.sh and ops/canary_slack_memory.sh hold while their task runs. The forward
+# switch holds it from right before the final idle count until the units started, so no canary task runs across the
+# switch; it waits for it as long as an hourly canary that started before the deploy took the code-reload lock polls
+# its task.
 CANARY_LOCK = Path("/run/rmp-canary.lock")
 CANARY_LOCK_WAIT_SEC = 420
 # How long a run waits before a launcher pass that finds Aura busy launches it to record ``postponed``.
@@ -1549,8 +1550,9 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
     copy of OpenClaw's dist when its patches change (``_copy_dist``). Then, holding the code-reload lock: the readiness
     baseline, the replay of the running workflows on the head's code and the live code (``_replay_live``), the
     hand-edit check and, last before the units stop, the host canary lock (``_canary_held``) and the strict idle count;
-    then ``applying`` with the venv plan, the switch window (``_switch``), the checks, and on failure the revert window. A run whose state is past ``landed``
-    was killed during or after its change: it resumes from its phase (``_resume``) and runs no step before the change.
+    then ``applying`` with the venv plan, the switch window (``_switch``), the checks, and on failure the revert window.
+    A run whose state is past ``landed`` was killed during or after its change: it resumes from its phase (``_resume``)
+    and runs no step before the change.
     """
     task, live = spec["task_id"], host.live
     run = _read_json(state_file(task))
