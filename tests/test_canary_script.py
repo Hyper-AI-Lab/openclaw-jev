@@ -20,10 +20,10 @@ def _executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _run(tmp_path: Path, answer: dict, **variables: str):
+def _run(tmp_path: Path, answer: dict, *, failing: str = "", **variables: str):
     """Run the canary with every GET /tasks/{id} answering ``answer``, and ``variables`` added to its environment.
     Returns (exit code, stdout, curl calls, health results written); each call of the venv's python is logged in
-    ``python.log``."""
+    ``python.log``, and one whose code holds ``failing`` exits 1."""
     tmp_path.mkdir(exist_ok=True)
     root = tmp_path / "rmp"
     (root / "venv" / "bin").mkdir(parents=True)
@@ -31,6 +31,9 @@ def _run(tmp_path: Path, answer: dict, **variables: str):
     # The two skip checks print 0; write_health_canary_result logs the call it was given.
     _executable(root / "venv" / "bin" / "python", f"""
 printf '%s\\n' "$*" >> {tmp_path / "python.log"}
+if [[ -n '{failing}' && "$2" == *'{failing}'* ]]; then
+  exit 1
+fi
 if [[ "$2" == *"write_health_canary_result("* ]]; then
   grep -F 'write_health_canary_result(' <<< "$2" >> {results}
 else
@@ -143,3 +146,16 @@ def test_an_unknown_caller_is_refused(tmp_path):
     code, out, calls, written = _run(tmp_path, {"status": "completed", "terminal": True}, RMP_CANARY_CALLER="hourly")
     assert code == 2 and out == "CANARY ERROR: unknown caller hourly\n"
     assert calls == [] and written == [] and _python_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("failing, line, reason", [
+    ("count_active_user_tasks_sync(strict=True)", "CANARY SKIP: active user tasks unknown", "active_users_unknown"),
+    ("_count_kind_slots(", "CANARY SKIP: user LLM slots unknown", "user_llm_slots_unknown")],
+    ids=["active user tasks", "user LLM slots"])
+def test_an_unknown_count_skips_the_canary(tmp_path, failing, line, reason):
+    code, out, calls, written = _run(tmp_path, {"status": "completed", "terminal": True}, failing=failing)
+    assert code == 0 and line in out and "CANARY OK" not in out
+    # No task is created and no result written; the health result is marked deferred, with the reason.
+    assert calls == [] and written == []
+    marks = [call for call in _python_calls(tmp_path) if call.startswith("maybe_mark_health_canary_deferred(")]
+    assert marks == [f"maybe_mark_health_canary_deferred(reason='{reason}', active_users=0)"]

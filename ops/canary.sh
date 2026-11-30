@@ -17,12 +17,13 @@ HOUR="$(date -u +%Y%m%dT%H%M)"
 KEY="canary:${CALLER}:${HOUR}"
 RESULT_FILE="${RMP_ROOT}/data/last_health_canary.json"
 
-# Soft skip: do not compete with live user work (prevents LLM starvation → false timeout).
+# Soft skip: do not compete with live user work (prevents LLM starvation → false timeout). Both counts must read 0: a
+# count that fails is unknown, and an unknown count skips too, so the canary never runs under unknown load.
 ACTIVE_USERS=$(
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.production.canary_sentinel import count_active_user_tasks_sync
-print(count_active_user_tasks_sync())
-" 2>/dev/null || echo 0
+print(count_active_user_tasks_sync(strict=True))
+" 2>/dev/null || echo unknown
 )
 if [[ "${ACTIVE_USERS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "CANARY SKIP: ${ACTIVE_USERS} active user task(s) — deferring hourly canary"
@@ -32,17 +33,33 @@ maybe_mark_health_canary_deferred(reason='active_user_tasks', active_users=int('
 " || true
   exit 0
 fi
+if [[ "${ACTIVE_USERS}" != "0" ]]; then
+  echo "CANARY SKIP: active user tasks unknown — deferring hourly canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_health_canary_deferred
+maybe_mark_health_canary_deferred(reason='active_users_unknown', active_users=0)
+" || true
+  exit 0
+fi
 USER_SLOTS=$(
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.llm.quota_broker import _count_kind_slots, _read_state
 print(_count_kind_slots(_read_state())[0])
-" 2>/dev/null || echo 0
+" 2>/dev/null || echo unknown
 )
 if [[ "${USER_SLOTS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "CANARY SKIP: ${USER_SLOTS} user LLM slot(s) in use — deferring hourly canary"
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.production.canary_sentinel import maybe_mark_health_canary_deferred
 maybe_mark_health_canary_deferred(reason='user_llm_slots', active_users=int('${USER_SLOTS}'))
+" || true
+  exit 0
+fi
+if [[ "${USER_SLOTS}" != "0" ]]; then
+  echo "CANARY SKIP: user LLM slots unknown — deferring hourly canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_health_canary_deferred
+maybe_mark_health_canary_deferred(reason='user_llm_slots_unknown', active_users=0)
 " || true
   exit 0
 fi
