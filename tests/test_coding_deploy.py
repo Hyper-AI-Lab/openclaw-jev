@@ -76,6 +76,7 @@ def repos(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "MIRRORS", tuple(mirrors))
     monkeypatch.setattr(deploy, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(deploy, "CODE_RELOAD_LOCK", tmp_path / "code-reload.lock")
+    monkeypatch.setattr(deploy, "CANARY_LOCK", tmp_path / "canary.lock")
     monkeypatch.setattr(venvs, "VENVS_ROOT", tmp_path / "venvs")
     # OpenClaw's dist, which a change of its patches copies, patches and restores (absent until a test makes it).
     monkeypatch.setattr(deploy, "OPENCLAW_DIST", tmp_path / "openclaw" / "dist")
@@ -1312,6 +1313,75 @@ def test_the_units_stop_before_main_moves_and_start_after_the_switch(repos):
         ("count", 0), ("systemctl", "stop", "rmp-api", old), ("count", 0),
         ("systemctl", "stop", "openclaw-gateway", "rmp-worker", old),
         ("systemctl", "start", "openclaw-gateway", "rmp-api", "rmp-worker", head)]
+
+
+class CanaryLockWatchingHost(FakeHost):
+    """Records each lock it holds, in order, and with each count, systemctl call and check whether the host canary
+    lock was held then, for another process that tries to take it: ("canary lock at", what, held)."""
+
+    def hold(self, lock, wait_sec):
+        self.calls.append(("hold", lock, wait_sec))
+        return super().hold(lock, wait_sec)
+
+    def watch(self, what):
+        fd = os.open(deploy.CANARY_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = False
+        except BlockingIOError:
+            held = True
+        finally:
+            os.close(fd)
+        self.calls.append(("canary lock at", what, held))
+
+    def active_user_tasks(self):
+        self.watch("count")
+        return super().active_user_tasks()
+
+    def systemctl(self, *args):
+        self.watch(args[0])
+        super().systemctl(*args)
+
+    def checks(self, restarted, baseline, *, ignore=()):
+        self.watch("checks")
+        return super().checks(restarted, baseline, ignore=ignore)
+
+
+def test_the_switch_holds_the_canary_lock(repos, monkeypatch):
+    head = repos.change({"app/a.py": "A = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+    # Another canary holds the lock: the run waits, before the final count, with nothing stopped.
+    monkeypatch.setattr(deploy, "CANARY_LOCK_WAIT_SEC", 0)
+    host, lines = CanaryLockWatchingHost(repos.live), []
+    with open(deploy.CANARY_LOCK, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append) is None
+    assert f"waiting: {deploy.CANARY_LOCK} stayed held for 0 s by another canary" in lines
+    assert not [c for c in host.calls if c[0] in ("count", "systemctl")]
+    assert state()["phase"] == "landed" and git(repos.live, "rev-parse", "main") == repos.old
+
+    # Free: taken under the code-reload lock right before the final count and held until the units started, so the
+    # checks' own canary can take it.
+    monkeypatch.setattr(deploy, "CANARY_LOCK_WAIT_SEC", 420)
+    host, lines = CanaryLockWatchingHost(repos.live), []
+    assert deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append)["status"] == "deployed"
+    holds = [(deploy.CODE_RELOAD_LOCK, deploy.LOCK_WAIT_SEC), (deploy.CANARY_LOCK, 420)]
+    assert [c[1:] for c in host.calls if c[0] == "hold"] == holds
+    assert [c[1:] for c in host.calls if c[0] == "canary lock at"] == [
+        ("count", True), ("stop", True), ("count", True), ("stop", True), ("start", True), ("checks", False)]
+    assert lines.index(f"holding {deploy.CODE_RELOAD_LOCK}") < lines.index(f"holding {deploy.CANARY_LOCK}")
+
+    # A resumed window holds it too.
+    head = merged_on_github(repos, {"app/a.py": "A = 3\n"})
+    deploy.queue(main_spec(head))
+    with pytest.raises(deploy.Interrupted):
+        deploy.self_deploy(main_spec(head), FakeHost(repos.live, kill_at=("start", 1)), log=lambda m: None)
+    assert state(deploy.MAIN)["phase"] == "merged"
+    host = CanaryLockWatchingHost(repos.live)
+    assert deploy.self_deploy(main_spec(head), host, log=lambda m: None)["status"] == "deployed"
+    assert [c[1:] for c in host.calls if c[0] == "hold"] == holds
+    assert [c[1:] for c in host.calls if c[0] == "canary lock at"] == [
+        ("stop", True), ("stop", True), ("start", True), ("checks", False)]
 
 
 class FailingHost(FakeHost):

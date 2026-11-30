@@ -22,7 +22,9 @@ from tests.production_guard import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-DENIED_DIRS = [root for root in DENIED_ROOTS if root != "/run/rmp-code-reload.lock"]
+# The host's lock files: the code-reload lock and the canary lock.
+LOCKS = ("/run/rmp-code-reload.lock", "/run/rmp-canary.lock")
+DENIED_DIRS = [root for root in DENIED_ROOTS if root not in LOCKS]
 INET, INET6, UNIX = (SimpleNamespace(family=family) for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX))
 # server.py's POST /config restart of the gateway, run with shell=True.
 CONFIG_RESTART = ("pkill -f 'openclaw-gateway' 2>/dev/null; sleep 2; "
@@ -64,11 +66,12 @@ def test_the_repo_roots_live_state_is_denied_inside_the_allowed_repo_root(tmp_pa
         assert not guard.denies(repo / path), path
 
 
-def test_the_code_reload_lock_is_denied_and_the_rest_of_run_is_not(tmp_path):
+@pytest.mark.parametrize("lock", LOCKS)
+def test_the_host_locks_are_denied_and_the_rest_of_run_is_not(tmp_path, lock):
     guard = Guard(DENIED_ROOTS, (tmp_path,), tmp_path / "repo")
-    assert guard.denies("/run/rmp-code-reload.lock")
+    assert guard.denies(lock)
     assert not guard.denies("/run/other")
-    assert not guard.denies("/run/rmp-code-reload.lock.d")
+    assert not guard.denies(f"{lock}.d")
 
 
 def test_a_symlink_from_an_allowed_root_into_a_denied_root_is_denied(tmp_path):
@@ -162,7 +165,7 @@ def popen(argv, *, cwd=None, env=None):
 @pytest.mark.parametrize("root", DENIED_ROOTS)
 def test_check_refuses_a_read_and_a_write_under_each_denied_root(root, tmp_path):
     guard = checking(tmp_path)
-    path = root if root == "/run/rmp-code-reload.lock" else f"{root}/hermetic-probe"
+    path = root if root in LOCKS else f"{root}/hermetic-probe"
     assert guard.check("open", (path, "r", os.O_RDONLY)) == f"production path {path}"
     assert guard.check("open", (path, "w", os.O_WRONLY | os.O_CREAT | os.O_TRUNC)) == f"production path {path}"
     assert guard.check("os.rename", (str(tmp_path / "new"), path, -1, -1)) == f"production path {path}"
@@ -173,6 +176,7 @@ def test_check_refuses_the_deploy_targets(tmp_path):
     assert guard.check("open", ("/etc/systemd/system/x.service", "w", os.O_WRONLY | os.O_CREAT))
     assert guard.check("os.listdir", ("/root/.cursor/rules",)) == "production path /root/.cursor/rules"
     assert guard.check("open", ("/run/rmp-code-reload.lock", "w", os.O_WRONLY | os.O_CREAT))
+    assert guard.check("open", ("/run/rmp-canary.lock", "w", os.O_WRONLY | os.O_CREAT))
 
 
 @pytest.mark.parametrize("allowed", [

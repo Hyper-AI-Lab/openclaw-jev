@@ -12,11 +12,11 @@ The unit first checks that the run still applies (GitHub's main is not live yet,
 live main), then blocks a change whose readiness-hashed host files or Claude Code pin are not installed on the host,
 then does its slow work (a reviewed run's land and CI wait, the venv of the head's lock files when they changed, and
 a copy of OpenClaw's dist when its patches changed), then holds the code-reload lock, replays the running workflows
-on the head's code, refuses mirrors edited by hand and, right after the strict idle count, stops the affected units,
-the API first with a second count; it points the live venv link at the new venv, fast-forwards the live ``main`` to
-GitHub's, reconciles the mirrors in full, applies OpenClaw's model policy and dist patches when they changed and
-starts the units again, then checks health, readiness (like with like: only a check that passed before can fail it)
-and a canary.
+on the head's code, refuses mirrors edited by hand and, holding the host canary lock from right before the strict
+idle count until the units started, stops the affected units, the API first with a second count; it points the live
+venv link at the new venv, fast-forwards the live ``main`` to GitHub's, reconciles the mirrors in full, applies
+OpenClaw's model policy and dist patches when they changed and starts the units again, then checks health, readiness
+(like with like: only a check that passed before can fail it) and a canary.
 It never installs a unit file; the result names the changed ones. On failure it reverts the live ``main`` the same
 way at once, the tree first and the venv after, then OpenClaw's dist and policy, lands the revert on GitHub as a pull
 request of its own whatever that window did, then checks health again. Each phase is written to the run's state as
@@ -41,7 +41,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +57,11 @@ logger = logging.getLogger(__name__)
 LIVE_REPO = Path(OPENCLAW_HOME) / "rmp"
 BUNDLES_DIR = CODE_ROOT / "bundles"
 CODE_RELOAD_LOCK = Path("/run/rmp-code-reload.lock")
+# The host canary lock, which ops/canary.sh and ops/canary_slack_memory.sh hold while their task runs. The forward switch
+# holds it from right before the final idle count until the units started, so no canary task runs across the switch;
+# it waits for it as long as an hourly canary that started before the deploy took the code-reload lock polls its task.
+CANARY_LOCK = Path("/run/rmp-canary.lock")
+CANARY_LOCK_WAIT_SEC = 420
 # How long a run waits before a launcher pass that finds Aura busy launches it to record ``postponed``.
 IDLE_WAIT_SEC = 2 * 3600
 # How long a deploy unit waits for the code-reload lock before it ends, leaving its run queued, and how often it tries.
@@ -1543,8 +1548,8 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
     (``_build_venv``), the copy of the web backends' venv when their requirements change (``_copy_web_venv``) and the
     copy of OpenClaw's dist when its patches change (``_copy_dist``). Then, holding the code-reload lock: the readiness
     baseline, the replay of the running workflows on the head's code and the live code (``_replay_live``), the
-    hand-edit check and, last before the units stop, the strict idle count; then ``applying`` with the venv plan, the
-    switch window (``_switch``), the checks, and on failure the revert window. A run whose state is past ``landed``
+    hand-edit check and, last before the units stop, the host canary lock (``_canary_held``) and the strict idle count;
+    then ``applying`` with the venv plan, the switch window (``_switch``), the checks, and on failure the revert window. A run whose state is past ``landed``
     was killed during or after its change: it resumes from its phase (``_resume``) and runs no step before the change.
     """
     task, live = spec["task_id"], host.live
@@ -1623,27 +1628,43 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
         return _apply_when_idle(host, task, run, log)
 
 
+@contextmanager
+def _canary_held(host: Host, log: Callable[[str], None]) -> Iterator[Optional[ExitStack]]:
+    """The host canary lock for a forward switch window, taken within ``CANARY_LOCK_WAIT_SEC``: the stack that holds
+    it, which the window closes once the units started (``_change``), so that the checks' own canary can take it; None,
+    logged as waiting, when another canary kept it."""
+    with ExitStack() as stack:
+        if not stack.enter_context(host.hold(CANARY_LOCK, CANARY_LOCK_WAIT_SEC)):
+            log(f"waiting: {CANARY_LOCK} stayed held for {CANARY_LOCK_WAIT_SEC} s by another canary")
+            yield None
+            return
+        log(f"holding {CANARY_LOCK}")
+        yield stack
+
+
 def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
                      log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
-    """From the time reserve on: the reserve, the final strict count, ``applying`` (with the venv plan, which the log
-    names too), then the change. A resumed run still at ``old`` that waits here goes back to its phase before
-    ``applying``, like a run that never reached it, unless its venv link no longer points at its recorded previous
-    venv (killed between the switch and the fast-forward): it then stays ``applying`` until its window completes."""
+    """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count,
+    ``applying`` (with the venv plan, which the log names too), then the change. A resumed run still at ``old`` that
+    waits here goes back to its phase before ``applying``, like a run that never reached it, unless its venv link no
+    longer points at its recorded previous venv (killed between the switch and the fast-forward): it then stays
+    ``applying`` until its window completes."""
     reserved = host.elapsed() <= DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC
     if not reserved:
         log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
             "for the change")
-    if not reserved or not _idle(host, log):
-        if run.get("phase") == "applying" and not _venv_moved(host.live, run):
-            _save(task, run, phase=_before_applying(run))
-        return None
-    _save(task, run, phase="applying")
-    plan = run.get("venv")
-    if plan:
-        # In the log too, so a plan whose state is lost later is still on record.
-        log(f"venv plan: target {plan['target']}, previous {plan['previous']}"
-            + (f", adopt {plan['adopt']}" if plan["adopt"] else ""))
-    return _change(host, task, run, log)
+    with _canary_held(host, log) if reserved else nullcontext() as canary:
+        if canary is None or not _idle(host, log):
+            if run.get("phase") == "applying" and not _venv_moved(host.live, run):
+                _save(task, run, phase=_before_applying(run))
+            return None
+        _save(task, run, phase="applying")
+        plan = run.get("venv")
+        if plan:
+            # In the log too, so a plan whose state is lost later is still on record.
+            log(f"venv plan: target {plan['target']}, previous {plan['previous']}"
+                + (f", adopt {plan['adopt']}" if plan["adopt"] else ""))
+        return _change(host, task, run, log, canary)
 
 
 def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
@@ -1658,7 +1679,10 @@ def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
             stopped_file(task).unlink(missing_ok=True)
         return _apply_when_idle(host, task, run, log)
     if phase in ("applying", "merged", "restarted") and now == run["head"]:
-        return _change(host, task, run, log)
+        if phase == "restarted":
+            return _change(host, task, run, log)
+        with _canary_held(host, log) as canary:
+            return None if canary is None else _change(host, task, run, log, canary)
     if phase == "reverting" and now in (run["head"], run.get("revert")):
         return _rollback(host, task, run, log)
     _start_again(host, task, run["affected"], log)
@@ -1672,12 +1696,21 @@ def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     return {"status": "failed", "summary": summary}
 
 
-def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
+def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None],
+            canary: Optional[ExitStack] = None) -> Optional[Dict[str, Any]]:
     """The switch window (unless the run restarted its units already), then the checks: the result, or None while the
-    API's drain found a task. A failure once the tree moved is a rollback; one before it is raised."""
+    API's drain found a task. ``canary`` holds the host canary lock for the window and is closed once the window is
+    left, before the checks run their own canary. A failure once the tree moved is a rollback; one before it is
+    raised."""
     try:
-        if run["phase"] != "restarted" and _switch(host, task, run, "forward", log) is None:
-            return None
+        if run["phase"] != "restarted":
+            try:
+                moved = _switch(host, task, run, "forward", log)
+            finally:
+                if canary is not None:
+                    canary.close()
+            if moved is None:
+                return None
         checked = host.checks(run["affected"], run["baseline"])
     except Exception as exc:
         # A rollback only once the tree moved, by the live main; a main that cannot be read raises, and the run's
