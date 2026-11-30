@@ -1063,11 +1063,8 @@ async def reserve_profile(
             return profile_id, slot_id
         last_reason = why[-1] if why else "unknown"
 
-        if slot_kind in ("canary", "heartbeat"):
-            raise TimeoutError(
-                "LLM quota: canary/heartbeat slot unavailable (user work has priority)"
-            )
-
+        # A canary or heartbeat waits like the others, at most CANARY_MAX_WAIT_SEC (wait_cap), and holds no slot
+        # while it waits; user work still preempts the slot it gets.
         remaining = give_up_at - time.time()
         if remaining <= 0:
             break
@@ -1103,6 +1100,11 @@ async def reserve_profile(
         slot_kind,
         last_reason,
     )
+    if slot_kind in ("canary", "heartbeat"):
+        raise TimeoutError(
+            f"LLM quota: canary/heartbeat slot unavailable (user work has priority; waited {waited:.0f}s: "
+            f"{last_reason})"
+        )
     raise TimeoutError(
         f"LLM quota: no slot/profile available within {waited:.0f}s ({last_reason})"
     )

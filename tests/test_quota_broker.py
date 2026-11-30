@@ -350,8 +350,9 @@ def test_canary_cannot_take_both_user_slots(monkeypatch, tmp_path):
     assert kinds.count("canary") == 1
 
 
-@pytest.mark.asyncio
-async def test_canary_reserve_does_not_wait_1800s(monkeypatch, tmp_path):
+def _a_canary_slot_held(monkeypatch, tmp_path):
+    """One key, and the one canary slot of a pool of 3 held by another canary's run (its session names no task); the
+    broker touches no OpenClaw file. Returns the settings of that pool, whose own wait is 1800 s."""
     state_file = tmp_path / "llm_quota.json"
     env_file = tmp_path / "openclaw.env"
     env_file.write_text("NVIDIA_API_KEY=k1\n")
@@ -359,12 +360,8 @@ async def test_canary_reserve_does_not_wait_1800s(monkeypatch, tmp_path):
     monkeypatch.setattr(qb, "LOCK_PATH", tmp_path / ".llm_quota.lock")
     monkeypatch.setattr(qb, "OPENCLAW_ENV_PATH", env_file)
     monkeypatch.setattr(qb, "_today_usage_by_profile", lambda: {})
-    monkeypatch.setattr(
-        qb,
-        "assign_openclaw_session_profile",
-        lambda session_key, profile_id: None,
-    )
-    now_ms = time.time() * 1000
+    monkeypatch.setattr(qb, "assign_openclaw_session_profile", lambda session_key, profile_id: None)
+    monkeypatch.setattr(qb, "_patch_auth_last_good", lambda profile_id: None)
     state_file.write_text(
         json.dumps(
             {
@@ -373,7 +370,7 @@ async def test_canary_reserve_does_not_wait_1800s(monkeypatch, tmp_path):
                     "active_slots": {
                         "slot-c": {
                             "profile_id": "nvidia:default",
-                            "started_ms": now_ms,
+                            "started_ms": time.time() * 1000,
                             "session_key": "agent:main:rmp_task_canary_held",
                             "kind": "canary",
                         }
@@ -383,24 +380,72 @@ async def test_canary_reserve_does_not_wait_1800s(monkeypatch, tmp_path):
             }
         )
     )
-    slept = []
+    return {"llm_quota": {"max_concurrent": 3, "min_interval_sec": 0, "max_wait_sec": 1800}}
+
+
+def _slots(tmp_path):
+    return json.loads((tmp_path / "llm_quota.json").read_text())["global"]["active_slots"]
+
+
+async def _reserve_canary(settings):
+    return await qb.reserve_profile(session_key="agent:main:rmp_task_canary_second", settings=settings, tags=["canary"],
+                                    task_type="canary")
+
+
+@pytest.mark.asyncio
+async def test_canary_reserve_does_not_wait_1800s(monkeypatch, tmp_path):
+    settings = _a_canary_slot_held(monkeypatch, tmp_path)
+    now, slept = [time.time()], []
 
     async def sleep(seconds):
         slept.append(seconds)
+        now[0] += seconds
 
-    # The broker's sleeps are recorded instead of slept; only the broker module sees the change.
+    # The broker's clock and sleeps are a fake that a sleep moves on; only the broker module sees the change.
     monkeypatch.setattr(qb, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep}))
-    settings = {"llm_quota": {"max_concurrent": 3, "min_interval_sec": 0, "max_wait_sec": 1800}}
-    # Refused at once: a canary's first failed attempt raises this before any wait, and a wait that ran out would
-    # raise "no slot/profile available within ..." instead.
+    monkeypatch.setattr(qb, "time", SimpleNamespace(time=lambda: now[0]))
     with pytest.raises(TimeoutError, match="canary/heartbeat slot unavailable"):
-        await qb.reserve_profile(
-            session_key="agent:main:rmp_task_canary_second",
-            settings=settings,
-            tags=["canary"],
-            task_type="canary",
-        )
-    assert slept == [], "a canary is refused without waiting"
+        await _reserve_canary(settings)
+    # The canary waits for its slot, bounded by CANARY_MAX_WAIT_SEC, never by the pool's 1800 s.
+    assert slept and sum(slept) == pytest.approx(qb.CANARY_MAX_WAIT_SEC)
+
+
+@pytest.mark.asyncio
+async def test_a_canary_waits_for_the_canary_slot(monkeypatch, tmp_path):
+    settings = _a_canary_slot_held(monkeypatch, tmp_path)
+    waiting = asyncio.create_task(_reserve_canary(settings))
+    await asyncio.sleep(0.2)
+    # The other canary's run ends: its slot is released, and the waiting canary takes the canary slot.
+    assert not waiting.done() and qb.release_profile_sync(slot_id="slot-c")
+    profile_id, slot_id = await asyncio.wait_for(waiting, 5)
+    assert profile_id == "nvidia:default" and slot_id != "slot-c"
+    assert {key: slot["kind"] for key, slot in _slots(tmp_path).items()} == {slot_id: "canary"}
+
+
+@pytest.mark.asyncio
+async def test_a_canary_gives_up_after_its_wait(monkeypatch, tmp_path):
+    settings = _a_canary_slot_held(monkeypatch, tmp_path)
+    monkeypatch.setattr(qb, "CANARY_MAX_WAIT_SEC", 0.3)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match=r"^LLM quota: canary/heartbeat slot unavailable \(user work has priority"):
+        await _reserve_canary(settings)
+    assert time.monotonic() - started >= 0.3
+    assert list(_slots(tmp_path)) == ["slot-c"]
+
+
+@pytest.mark.asyncio
+async def test_a_user_reservation_is_not_delayed_by_a_waiting_canary(monkeypatch, tmp_path):
+    settings = _a_canary_slot_held(monkeypatch, tmp_path)
+    waiting = asyncio.create_task(_reserve_canary(settings))
+    await asyncio.sleep(0.1)
+    # A waiting canary holds no slot, so a user reservation takes one at once and preempts nothing.
+    started = time.monotonic()
+    _, user_slot = await qb.reserve_profile(session_key="agent:main:main", settings=settings, kind="user")
+    assert time.monotonic() - started < 1 and not waiting.done()
+    assert {key: slot["kind"] for key, slot in _slots(tmp_path).items()} == {"slot-c": "canary", user_slot: "user"}
+    assert qb.release_profile_sync(slot_id="slot-c")
+    _, canary_slot = await asyncio.wait_for(waiting, 5)
+    assert {key: slot["kind"] for key, slot in _slots(tmp_path).items()} == {user_slot: "user", canary_slot: "canary"}
 
 
 CANARY_TID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
