@@ -79,6 +79,8 @@ write_health_canary_result(status='${status}', task_id='${task_id}', error='''${
 }
 
 run_sentinel() {
+  # The canary lock goes first: the sentinel's recovery canary takes it too.
+  exec 8>&-
   if [[ "${RMP_CANARY_SKIP_SENTINEL:-0}" == "1" ]]; then
     return 0
   fi
@@ -87,6 +89,24 @@ run_sentinel() {
     ./venv/bin/python -m app.production.canary_sentinel --trigger health_canary
   ) || true
 }
+
+# One canary at a time on the host: the lock is held from here to the last poll, and released before the sentinel runs.
+# The timer and the recovery skip while another canary holds it; the deploy waits for it, then is inconclusive.
+LOCK="${RMP_CANARY_LOCK:-/run/rmp-canary.lock}"
+exec 8>"${LOCK}"
+if [[ "${CALLER}" == deploy ]]; then
+  if ! flock -w "${RMP_CANARY_LOCK_WAIT_SEC:-120}" 8; then
+    echo "CANARY INCONCLUSIVE: another canary held the canary lock"
+    exit 3
+  fi
+elif ! flock -n 8; then
+  echo "CANARY SKIP: another canary is running — deferring hourly canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_health_canary_deferred
+maybe_mark_health_canary_deferred(reason='another_canary', active_users=0)
+" || true
+  exit 0
+fi
 
 RESP=$(curl -sS -w "\n%{http_code}" -X POST "http://127.0.0.1:8000/tasks" \
   -H "Content-Type: application/json" \

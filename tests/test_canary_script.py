@@ -1,17 +1,23 @@
 """ops/canary.sh ends on any terminal status of its task: completed is OK, every other terminal status fails at once,
 and only a task still active after the last poll times out and is cancelled. Each caller (the timer, the sentinel's
-recovery, the deploy) keys its own task, and for the deploy a task that lost the canary slot is inconclusive."""
+recovery, the deploy) keys its own task, and for the deploy a task that lost the canary slot is inconclusive. One
+canary runs at a time: canary.sh and ops/canary_slack_memory.sh share the host canary lock, here a file under tmp_path
+(RMP_CANARY_LOCK), which flock takes for real."""
+import fcntl
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ops" / "canary.sh"
+MEMORY_SCRIPT = SCRIPT.with_name("canary_slack_memory.sh")
 TASK_ID = "c0ffee00-0000-4000-8000-000000000001"
 
 
@@ -20,37 +26,40 @@ def _executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _run(tmp_path: Path, answer: dict, *, failing: str = "", **variables: str):
-    """Run the canary with every GET /tasks/{id} answering ``answer``, and ``variables`` added to its environment.
-    Returns (exit code, stdout, curl calls, health results written); each call of the venv's python is logged in
-    ``python.log``, and one whose code holds ``failing`` exits 1."""
+def _fakes(tmp_path: Path, answer: dict, failing: str = "") -> dict:
+    """A root whose venv's python and a curl and sleep first on PATH are fakes, and a canary lock, all under
+    ``tmp_path``; the environment that points a canary script at them, each asserted to resolve there first. Every
+    GET /tasks/{id} answers ``answer``. The skip checks print 0; each call of the venv's python is logged in
+    ``python.log``, and one whose code holds ``failing`` exits 1; write_health_canary_result logs the call it was given
+    in ``results.log``; the sentinel logs whether it could take the canary lock in ``lock.log``, and so does each poll,
+    at which the canary holds it."""
     tmp_path.mkdir(exist_ok=True)
-    root = tmp_path / "rmp"
+    root, lock, held = tmp_path / "rmp", tmp_path / "canary.lock", tmp_path / "lock.log"
     (root / "venv" / "bin").mkdir(parents=True)
-    results = tmp_path / "results.log"
-    # The two skip checks print 0; write_health_canary_result logs the call it was given.
+    probe = f"flock -n {lock} true && echo \"$WHO free\" >> {held} || echo \"$WHO held\" >> {held}"
     _executable(root / "venv" / "bin" / "python", f"""
 printf '%s\\n' "$*" >> {tmp_path / "python.log"}
 if [[ -n '{failing}' && "$2" == *'{failing}'* ]]; then
   exit 1
 fi
-if [[ "$2" == *"write_health_canary_result("* ]]; then
-  grep -F 'write_health_canary_result(' <<< "$2" >> {results}
+if [[ "$1" == "-m" ]]; then
+  WHO=sentinel; {probe}
+elif [[ "$2" == *"write_health_canary_result("* ]]; then
+  grep -F 'write_health_canary_result(' <<< "$2" >> {tmp_path / "results.log"}
 else
   echo 0
 fi
 """)
     fakes = tmp_path / "bin"
     fakes.mkdir()
-    calls = tmp_path / "curl.log"
     reply = tmp_path / "task.json"
     reply.write_text(json.dumps(answer))
     _executable(fakes / "curl", f"""
-printf '%s\\n' "$*" >> {calls}
+printf '%s\\n' "$*" >> {tmp_path / "curl.log"}
 case "$*" in
   *"-X POST"*/cancel*) ;;
   *"-X POST"*) printf '{{"task_id": "{TASK_ID}"}}\\n200' ;;
-  *) cat {reply} ;;
+  *) WHO=poll; {probe}; cat {reply} ;;
 esac
 """)
     _executable(fakes / "sleep", "exit 0\n")
@@ -59,18 +68,29 @@ esac
         "PATH": f"{fakes}:{os.environ['PATH']}",
         "RMP_ROOT": str(root),
         "RMP_API_KEY": "k",
-        "RMP_CANARY_SKIP_SENTINEL": "1",
-        "RMP_CANARY_MAX_POLLS": "3",
-        **variables,
+        "RMP_CANARY_LOCK": str(lock),
     }
-    # The script must reach only the fakes, never this host's curl, sleep or RMP venv.
+    # The script must reach only the fakes, never this host's curl, sleep, RMP venv or canary lock.
     assert shutil.which("curl", path=env["PATH"]) == str(fakes / "curl")
     assert shutil.which("sleep", path=env["PATH"]) == str(fakes / "sleep")
     python = Path(env["RMP_ROOT"]) / "venv" / "bin" / "python"
     assert python.is_file() and python.is_relative_to(tmp_path)
+    assert Path(env["RMP_CANARY_LOCK"]).is_relative_to(tmp_path)
+    return env
+
+
+def _logged(tmp_path: Path, name: str):
+    log = tmp_path / name
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _run(tmp_path: Path, answer: dict, *, failing: str = "", **variables: str):
+    """Run the canary with every GET /tasks/{id} answering ``answer`` (``_fakes``), and ``variables`` added to its
+    environment. Returns (exit code, stdout, curl calls, health results written)."""
+    env = {**_fakes(tmp_path, answer, failing), "RMP_CANARY_SKIP_SENTINEL": "1", "RMP_CANARY_MAX_POLLS": "3",
+           **variables}
     run = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
-    written = results.read_text().splitlines() if results.exists() else []
-    return run.returncode, run.stdout, calls.read_text().splitlines() if calls.exists() else [], written
+    return run.returncode, run.stdout, _logged(tmp_path, "curl.log"), _logged(tmp_path, "results.log")
 
 
 def _polls(calls):
@@ -112,8 +132,7 @@ def test_every_other_terminal_status_fails_at_once(tmp_path, status):
 
 
 def _python_calls(tmp_path):
-    log = tmp_path / "python.log"
-    return log.read_text().splitlines() if log.exists() else []
+    return _logged(tmp_path, "python.log")
 
 
 @pytest.mark.parametrize("status", ["compensated", "cancelled", "stopped_by_user"])
@@ -159,3 +178,55 @@ def test_an_unknown_count_skips_the_canary(tmp_path, failing, line, reason):
     assert calls == [] and written == []
     marks = [call for call in _python_calls(tmp_path) if call.startswith("maybe_mark_health_canary_deferred(")]
     assert marks == [f"maybe_mark_health_canary_deferred(reason='{reason}', active_users=0)"]
+
+
+@contextmanager
+def _held(lock: Path):
+    """Another canary holds the canary lock ``lock`` for the ``with`` block."""
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("caller", ["timer", "recovery"])
+def test_a_timer_canary_skips_while_another_runs(tmp_path, caller):
+    with _held(tmp_path / "canary.lock"):
+        code, out, calls, written = _run(tmp_path, {"status": "completed", "terminal": True},
+                                         RMP_CANARY_CALLER=caller)
+    assert code == 0 and "CANARY SKIP: another canary is running" in out
+    assert calls == [] and written == []
+    marks = [call for call in _python_calls(tmp_path) if call.startswith("maybe_mark_health_canary_deferred(")]
+    assert marks == ["maybe_mark_health_canary_deferred(reason='another_canary', active_users=0)"]
+
+
+def test_a_deploy_canary_waits_then_is_inconclusive(tmp_path):
+    started = time.monotonic()
+    with _held(tmp_path / "canary.lock"):
+        code, out, calls, written = _run(tmp_path, {"status": "completed", "terminal": True},
+                                         RMP_CANARY_CALLER="deploy", RMP_CANARY_LOCK_WAIT_SEC="1")
+    assert time.monotonic() - started >= 1
+    assert code == 3 and out.splitlines()[-1] == "CANARY INCONCLUSIVE: another canary held the canary lock"
+    assert calls == [] and written == []
+
+
+def test_the_lock_is_released_before_the_sentinel(tmp_path):
+    code, out, calls, written = _run(tmp_path, {"status": "failed", "terminal": True},
+                                     RMP_CANARY_SKIP_SENTINEL="0")
+    assert code == 1 and "CANARY FAIL: task failed" in out
+    # Held while the canary polled its task; free for the sentinel, whose recovery canary takes it too.
+    assert _logged(tmp_path, "lock.log") == ["poll held", "sentinel free"]
+
+
+def test_the_memory_canary_skips_while_another_canary_runs(tmp_path):
+    # The script reads its root from the environment, so it reaches the fakes, never the live checkout.
+    assert 'RMP_ROOT="${RMP_ROOT:-/root/.openclaw/rmp}"' in MEMORY_SCRIPT.read_text()
+    env = _fakes(tmp_path, {"status": "completed"})
+    with _held(tmp_path / "canary.lock"):
+        run = subprocess.run(["bash", str(MEMORY_SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and "CANARY SKIP: another canary is running" in run.stdout
+    assert _logged(tmp_path, "curl.log") == []
+    marks = [call for call in _python_calls(tmp_path) if call.startswith("maybe_mark_memory_canary_deferred(")]
+    assert marks == ["maybe_mark_memory_canary_deferred(reason='another_canary', active_users=0)"]
