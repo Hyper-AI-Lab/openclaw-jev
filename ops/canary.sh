@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Hourly RMP canary — lightweight task proving OpenClaw dispatch path is alive.
+# RMP_CANARY_CALLER names who runs it: the hourly timer (the default), the sentinel's recovery or the deploy's checks.
+# Each caller keys its own task, so the deploy never shares a task created before its restart. For the deploy, a task
+# that was compensated, cancelled or stopped lost the canary slot: that is inconclusive (exit 3), not a failure.
 set -euo pipefail
 
 RMP_ROOT="${RMP_ROOT:-/root/.openclaw/rmp}"
 SETTINGS="${RMP_ROOT}/settings.json"
+CALLER="${RMP_CANARY_CALLER:-timer}"
+case "${CALLER}" in
+  timer|recovery|deploy) ;;
+  *) echo "CANARY ERROR: unknown caller ${CALLER}"; exit 2 ;;
+esac
 API_KEY="${RMP_API_KEY:-$(python3 -c "import json; print(json.load(open('${SETTINGS}'))['api_key'])")}"
 HOUR="$(date -u +%Y%m%dT%H%M)"
-KEY="canary:${HOUR}"
+KEY="canary:${CALLER}:${HOUR}"
 RESULT_FILE="${RMP_ROOT}/data/last_health_canary.json"
 
 # Soft skip: do not compete with live user work (prevents LLM starvation → false timeout).
@@ -113,8 +121,12 @@ except Exception:
     exit 0
   fi
   # Any other terminal status (failed, compensated, cancelled, stopped_by_user) ends the canary now: nothing is left
-  # to wait for or to cancel.
+  # to wait for or to cancel. The deploy's task that did not fail lost the canary slot: inconclusive, nothing recorded.
   if [[ "$TERMINAL" == "yes" ]]; then
+    if [[ "${CALLER}" == deploy && "$STATUS" =~ ^(compensated|cancelled|stopped_by_user)$ ]]; then
+      echo "CANARY INCONCLUSIVE: task ${STATUS}"
+      exit 3
+    fi
     write_result failed "${TASK_ID}" "task ${STATUS}"
     echo "CANARY FAIL: task ${STATUS}"
     run_sentinel
