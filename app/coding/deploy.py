@@ -1697,12 +1697,16 @@ def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
         return _rollback(host, task, run, log)
     _start_again(host, task, run["affected"], log)
     summary = f"The live main is {now[:12]}, which this deploy did not make; please check it."
+    # A copy has one place per task, which the task's next run takes over: that run may replace or remove it once it
+    # is queued (GitHub's main, by the watcher).
+    owner = "GitHub's main" if task == MAIN else f"task {task}"
+    until = f"until the next deploy of {owner} is queued"
     if _web_venv_copy(task).is_dir():
-        summary += (f" The web backends' venv from before this deploy is kept at {_web_venv_copy(task)}, to be renamed "
-                    f"back to {WEB_VENV} by hand if it is needed.")
+        summary += (f" The web backends' venv from before this deploy is kept at {_web_venv_copy(task)} {until}, to be "
+                    f"renamed back to {WEB_VENV} by hand before then if it is needed.")
     if _dist_copy(task).is_dir():
-        summary += (f" OpenClaw's dist from before this deploy is kept at {_dist_copy(task)}, to be put back over "
-                    f"{OPENCLAW_DIST} by hand (deploy.restore_tree) if it is needed.")
+        summary += (f" OpenClaw's dist from before this deploy is kept at {_dist_copy(task)} {until}, to be put back "
+                    f"over {OPENCLAW_DIST} by hand (deploy.restore_tree) before then if it is needed.")
     return {"status": "failed", "summary": summary}
 
 

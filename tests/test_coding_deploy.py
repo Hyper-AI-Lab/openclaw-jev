@@ -3700,8 +3700,8 @@ def test_a_result_after_applying_keeps_the_web_venv_copy(repos, web_venv, monkey
     assert result["status"] == "failed" and "which this deploy did not make" in result["summary"]
     # The copy is the only way back to the venv from before the change: it is kept, and the summary names it.
     assert files_in(copy) == before and not deploy.state_file("t1").exists()
-    assert (f"The web backends' venv from before this deploy is kept at {copy}, to be renamed back to {web_venv} by "
-            "hand if it is needed.") in result["summary"]
+    assert (f"The web backends' venv from before this deploy is kept at {copy} until the next deploy of task t1 is "
+            f"queued, to be renamed back to {web_venv} by hand before then if it is needed.") in result["summary"]
 
 
 @pytest.mark.parametrize("then", ["deployed", "rolled_back"])
@@ -4326,27 +4326,33 @@ def test_the_revert_log_names_openclaws_side_and_the_replay_names_its_unregister
     assert '"unregistered": {id: type}' in deploy.Host.replay.__doc__
 
 
-def test_a_result_after_applying_keeps_the_dist_copy(repos, dist, monkeypatch):
+@pytest.mark.parametrize("source", ["reviewed", "github"])
+def test_a_result_after_applying_keeps_the_dist_copy(repos, dist, monkeypatch, source):
     unit, seen = deploy_unit(monkeypatch)
-    before, copy = files_in(dist), deploy.RUNS_DIR / "t1" / "openclaw-dist.before"
-    head = repos.change({"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
-    deploy.queue(reviewed(repos, head=head))
+    if source == "github":
+        head = merged_on_github(repos, {"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
+        task, the_spec, owner = deploy.MAIN, main_spec(head), "GitHub's main"
+    else:
+        head = repos.change({"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
+        task, the_spec, owner = "t1", reviewed(repos, head=head), "task t1"
+    before, copy = files_in(dist), deploy.RUNS_DIR / task / "openclaw-dist.before"
+    deploy.queue(the_spec)
     # Killed at the start, after the patch: the dist is patched, and the copy is the only way back.
     with pytest.raises(deploy.Interrupted):
-        deploy.self_deploy(reviewed(repos, head=head), FakeHost(repos.live, patch=patching, kill_at=("start", 1)),
-                           log=lambda m: None)
-    assert state()["phase"] == "merged" and files_in(copy) == before != files_in(dist)
+        deploy.self_deploy(the_spec, FakeHost(repos.live, patch=patching, kill_at=("start", 1)), log=lambda m: None)
+    assert state(task)["phase"] == "merged" and files_in(copy) == before != files_in(dist)
     # The live main moves under the killed run: its resume ends failed, from merged.
     write(repos.live, {"docs/d.md": "someone else's commit\n"})
     commit(repos.live, "a commit no deploy made")
     monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live))
-    assert unit.main(str(deploy.spec_file("t1"))) == 1
-    result = json.loads(deploy.spec_file("t1").with_name("result.json").read_text())
+    assert unit.main(str(deploy.spec_file(task))) == 1
+    result = json.loads(deploy.spec_file(task).with_name("result.json").read_text())
     assert result["status"] == "failed" and "which this deploy did not make" in result["summary"]
-    # Kept, and named in the summary.
-    assert files_in(copy) == before and not deploy.state_file("t1").exists()
-    assert (f"OpenClaw's dist from before this deploy is kept at {copy}, to be put back over {dist} by hand "
-            "(deploy.restore_tree) if it is needed.") in result["summary"]
+    # Kept, and named in the summary with how long it is kept: the task's next run takes its place over, and for
+    # GitHub's main that run comes with its next commit.
+    assert files_in(copy) == before and not deploy.state_file(task).exists()
+    assert (f"OpenClaw's dist from before this deploy is kept at {copy} until the next deploy of {owner} is queued, "
+            f"to be put back over {dist} by hand (deploy.restore_tree) before then if it is needed.") in result["summary"]
 
 
 @pytest.mark.parametrize("config", [
