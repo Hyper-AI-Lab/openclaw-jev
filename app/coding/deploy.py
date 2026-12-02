@@ -45,7 +45,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 from app.coding import deploy_checks, github, venvs, verify, workspace
 from app.coding.units import CLAUDE_BIN, CODE_ROOT, CODER_USER, JOBS_DIR, MANAGED_SETTINGS, RUNS_DIR
@@ -135,7 +135,10 @@ HOST_INSTALLED = (
 )
 # Where the Claude Code pin is set: these keys of DEFAULT_CODING, unless settings.json's own ``coding`` sets them.
 CLAUDE_PIN_SOURCE = "app/config.py"
+CLAUDE_PIN_DICT = "DEFAULT_CODING"
 CLAUDE_PIN_KEYS = ("claude_version", "claude_sha256")
+# The methods that change a dict in place: one called on DEFAULT_CODING makes its pin unreadable.
+DICT_MUTATORS = ("update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__")
 
 
 class Interrupted(BaseException):
@@ -303,23 +306,50 @@ def host_file_drift(repo: Path, commit: str = "HEAD") -> Dict[str, List[str]]:
     return drift
 
 
+def _may_change_pin_dict(node: ast.AST, assignments: Set[int]) -> bool:
+    """Whether ``node`` may change ``DEFAULT_CODING`` other than as one of its module-level assignments
+    (``assignments``, the ids of their targets): another binding of the name, an item assigned or deleted, a method
+    that changes a dict in place, or an import of the name."""
+    def pin_dict(name: ast.AST) -> bool:
+        return isinstance(name, ast.Name) and name.id == CLAUDE_PIN_DICT
+
+    if isinstance(node, ast.Name):
+        return pin_dict(node) and not isinstance(node.ctx, ast.Load) and id(node) not in assignments
+    if isinstance(node, ast.Subscript):
+        return pin_dict(node.value) and not isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.Attribute):
+        return pin_dict(node.value) and node.attr in DICT_MUTATORS
+    if isinstance(node, ast.alias):
+        return CLAUDE_PIN_DICT in (node.name, node.asname)
+    return False
+
+
 def _default_pin(live: Path, commit: str) -> Optional[Dict[str, Any]]:
     """The Claude Code pin in ``commit``'s ``DEFAULT_CODING`` (``CLAUDE_PIN_KEYS``), read from its ``app/config.py``
-    with ``ast``: the commit's code is never imported. None when it cannot be read that way: no such file, one that
-    does not parse, no ``DEFAULT_CODING`` dict literal, or no literal string ``claude_version`` in it."""
+    with ``ast`` as Python leaves it at import: the last module-level ``DEFAULT_CODING = {...}``. The commit's code is
+    never imported. None when it cannot be read that way: no such file, one that does not parse, a last module-level
+    assignment that is not a dict literal or spreads another dict into it, no literal string ``claude_version`` in it,
+    or anything else that may change ``DEFAULT_CODING``: another binding of the name (inside a block or a function, an
+    augmented assignment, a ``del``, an import), an item assigned or deleted, or a method that changes a dict called on
+    it."""
     try:
         module = ast.parse(_git_bytes(live, "show", f"{commit}:{CLAUDE_PIN_SOURCE}"))
+        last, assignments = None, set()
         for node in module.body:
             targets = (node.targets if isinstance(node, ast.Assign) else
                        [node.target] if isinstance(node, ast.AnnAssign) else [])
-            if any(isinstance(target, ast.Name) and target.id == "DEFAULT_CODING" for target in targets) and isinstance(
-                    node.value, ast.Dict):
-                pin = {key.value: ast.literal_eval(value) for key, value in zip(node.value.keys, node.value.values)
-                       if isinstance(key, ast.Constant) and key.value in CLAUDE_PIN_KEYS}
-                return pin if isinstance(pin.get("claude_version"), str) else None
+            if any(isinstance(target, ast.Name) and target.id == CLAUDE_PIN_DICT for target in targets):
+                assignments.update(id(target) for target in targets)
+                last = node.value if node.value is not None else last
+        if any(_may_change_pin_dict(node, assignments) for node in ast.walk(module)):
+            return None
+        if not isinstance(last, ast.Dict) or None in last.keys:
+            return None
+        pin = {key.value: ast.literal_eval(value) for key, value in zip(last.keys, last.values)
+               if isinstance(key, ast.Constant) and key.value in CLAUDE_PIN_KEYS}
+        return pin if isinstance(pin.get("claude_version"), str) else None
     except Exception:
         return None
-    return None
 
 
 def claude_pin(live: Path, commit: str, own: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:

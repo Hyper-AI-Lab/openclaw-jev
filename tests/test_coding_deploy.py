@@ -4371,6 +4371,57 @@ def test_an_unreadable_claude_pin_at_head_is_logged_and_no_gap(repos, config):
     assert ("installed_claude",) not in host.calls
 
 
+PIN_300 = {"claude_version": "2.1.300", "claude_sha256": "b" * 64}
+
+
+@pytest.mark.parametrize("tail, pin", [
+    (CONFIG.format("2.1.300", "b" * 64), PIN_300),
+    ('DEFAULT_CODING["claude_version"] = "2.1.300"\n', None),
+    ('DEFAULT_CODING.update(claude_version="2.1.300")\n', None),
+    ('DEFAULT_CODING |= {"claude_version": "2.1.300"}\n', None),
+    ('del DEFAULT_CODING["claude_sha256"]\n', None),
+    ('if True:\n    DEFAULT_CODING = {"claude_version": "2.1.300"}\n', None),
+    ('def pin():\n    global DEFAULT_CODING\n    DEFAULT_CODING = {}\n', None),
+    ('from app.pins import DEFAULT_CODING\n', None),
+    ('BASE = {"claude_version": "2.1.300"}\nDEFAULT_CODING = {"enabled": True, **BASE}\n', None),
+    ('def merged(coding):\n    return {**DEFAULT_CODING, **coding, "x": DEFAULT_CODING.get("x")}\n',
+     {"claude_version": "2.1.288", "claude_sha256": "a" * 64})],
+    ids=["a second assignment", "an item assigned", "update", "an augmented assignment", "an item deleted",
+         "an assignment in a block", "a global", "an import", "a spread", "reads only"])
+def test_the_claude_pin_is_read_as_python_leaves_it(repos, tail, pin):
+    # The last module-level assignment is the one Python keeps; anything else that may change it is unreadable.
+    write(repos.live, {"app/config.py": CONFIG.format("2.1.288", "a" * 64) + tail})
+    assert deploy._default_pin(repos.live, commit(repos.live, "a config")) == pin
+
+
+def test_the_claude_pin_of_this_repos_config_is_read(repos):
+    from app import config
+
+    write(repos.live, {"app/config.py": (ROOT / "app" / "config.py").read_text()})
+    assert deploy._default_pin(repos.live, commit(repos.live, "this repo's config")) == {
+        key: config.DEFAULT_CODING[key] for key in deploy.CLAUDE_PIN_KEYS if key in config.DEFAULT_CODING}
+
+
+@pytest.mark.parametrize("tail", ['DEFAULT_CODING = {"claude_version": "2.1.300", "claude_sha256": "' + "b" * 64 + '"}\n',
+                                  'DEFAULT_CODING["claude_version"] = "2.1.300"\n'],
+                         ids=["a second assignment", "an item assigned"])
+def test_a_pin_moved_after_the_first_assignment_is_not_missed(repos, tail):
+    write(repos.live, {"app/config.py": CONFIG.format("2.1.288", "a" * 64)})
+    repos.old = commit(repos.live, "the pin as installed")
+    head = merged_on_github(repos, {"app/config.py": CONFIG.format("2.1.288", "a" * 64) + tail})
+    lines = []
+    result = deploy.self_deploy(main_spec(head), FakeHost(repos.live, claude=("2.1.288", "a" * 64)),
+                                log=lines.append)
+    if tail.startswith("DEFAULT_CODING ="):
+        # Python keeps the second assignment: its pin is not installed, so the run is blocked.
+        assert result["status"] == "blocked" and result["needs_install"] == [
+            f"Claude Code 2.1.300 (sha256 {'b' * 64}) as {units.CLAUDE_BIN}"]
+    else:
+        # A pin changed in place cannot be read: logged, and readiness checks it after the deploy.
+        assert result["status"] == "deployed"
+        assert "the Claude Code pin at head could not be read; readiness checks it after the deploy" in lines
+
+
 def test_a_version_only_claude_pin_compares_the_version_only(repos):
     write(repos.live, {"app/config.py": CONFIG.format("2.1.288", "a" * 64)})
     repos.old = commit(repos.live, "the pin as installed")
