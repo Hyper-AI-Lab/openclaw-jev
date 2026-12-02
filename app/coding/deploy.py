@@ -1007,19 +1007,22 @@ class Host:
         if not tool.is_file():
             return {"error": f"{tree} has no ops/replay_live.py"}
         try:
-            run = subprocess.run([str(venv / "bin" / "python"), str(tool)], cwd=tree, capture_output=True, text=True,
+            run = subprocess.run([str(venv / "bin" / "python"), str(tool)], cwd=tree, capture_output=True,
                                  env={**os.environ, "PYTHONPATH": str(tree)}, timeout=REPLAY_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
             return {"error": f"it did not finish within {REPLAY_TIMEOUT_SEC} s"}
         except OSError as exc:
             return {"error": str(exc)[:300]}
-        lines = run.stdout.strip().splitlines()
+        try:
+            lines = run.stdout.decode().strip().splitlines()
+        except UnicodeDecodeError as exc:
+            return {"error": f"its output is not UTF-8 ({str(exc)[:300]})"}
         try:
             result = json.loads(lines[-1]) if lines else None
         except ValueError:
             result = None
         if not isinstance(result, dict):
-            return {"error": f"exit {run.returncode}: {run.stderr.strip()[-300:]}"}
+            return {"error": f"exit {run.returncode}: {run.stderr.decode(errors='replace').strip()[-300:]}"}
         if run.returncode != 0 or "error" in result:
             return {"error": result.get("error") or f"exit {run.returncode}"}
         return result
@@ -1168,14 +1171,17 @@ def _build_venv(host: Host, task: str, head: str, changed: List[Tuple[str, str]]
 def _replay_answer(answer: Any, mappings: Tuple[str, ...] = ("failed",)) -> Dict[str, Any]:
     """A replay's answer as ``_replay_live`` reads it: ``{"error": ...}`` as it is, else ``replayed``, a list of ids,
     and ``mappings``, each a dict: ``failed``, ids with their errors, and from the head's tree ``unregistered``, the
-    running workflows of types it does not register. Any other answer could not come from a replay that ran: it is an
-    error."""
+    running workflows of types it does not register; every id, error and type a string. Any other answer could not come
+    from a replay that ran: it is an error."""
     if isinstance(answer, dict) and "error" in answer:
         return answer
-    if isinstance(answer, dict) and isinstance(answer.get("replayed"), list) and all(
-            isinstance(answer.get(key), dict) for key in mappings):
-        return answer
-    return {"error": f"the replay's answer lacks one of {', '.join(('replayed', *mappings))} ({str(answer)[:100]})"}
+    if not (isinstance(answer, dict) and isinstance(answer.get("replayed"), list) and all(
+            isinstance(answer.get(key), dict) for key in mappings)):
+        return {"error": f"the replay's answer lacks one of {', '.join(('replayed', *mappings))} ({str(answer)[:100]})"}
+    words = [*answer["replayed"], *(word for key in mappings for pair in answer[key].items() for word in pair)]
+    if not all(isinstance(word, str) for word in words):
+        return {"error": f"the replay's answer holds an id, error or type that is not a string ({str(answer)[:100]})"}
+    return answer
 
 
 def _replay_line(code: str, answer: Dict[str, Any]) -> str:

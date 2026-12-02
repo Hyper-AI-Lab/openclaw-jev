@@ -3990,6 +3990,43 @@ def test_a_replay_answer_without_its_keys_is_reported_not_blocking(repos, tmp_pa
                                       f"{lacks} ({{}})).")
 
 
+@pytest.mark.parametrize("answers", ["the head's ids", "the live errors", "a tool printing non-UTF-8"])
+def test_a_replay_answer_of_the_wrong_types_is_reported_not_blocking(repos, tmp_path, answers):
+    # Both trees carry the tool, so the host's own replay runs it on its interpreter.
+    write(repos.live, {"ops/replay_live.py": "# the tool\n"})
+    repos.old = commit(repos.live, "the tool")
+    git(repos.live, "push", "-q", "origin", "main")
+    head = merged_on_github(repos, {"app/a.py": "A = 2\n"})
+    venv = tmp_path / "printing-venv"
+    write(venv, {"bin/python": "#!/bin/sh\nprintf '\\377\\n'\n"})
+    (venv / "bin" / "python").chmod(0o755)
+
+    class PrintingHost(FakeHost):
+        """Runs each tree's tool for real, on an interpreter that prints a byte that is not UTF-8."""
+
+        def replay(self, tree, *, venv=None):
+            return deploy.Host.replay(self, tree, venv=tmp_path / "printing-venv")
+
+    nothing = {"replayed": [], "failed": {}, "unregistered": {}}
+    if answers == "a tool printing non-UTF-8":
+        host = PrintingHost(repos.live)
+        reason = "its output is not UTF-8 ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte)"
+    elif answers == "the head's ids":
+        answer = {"replayed": [7], "failed": {}, "unregistered": {}}
+        host = FakeHost(repos.live, replays=[answer, nothing])
+        reason = f"the replay's answer holds an id, error or type that is not a string ({answer})"
+    else:
+        answer = {"replayed": ["workflow-a"], "failed": {"workflow-b": None}}
+        host = FakeHost(repos.live, replays=[nothing, answer])
+        reason = f"the replay's answer holds an id, error or type that is not a string ({answer})"
+    lines = []
+    result = deploy.self_deploy(main_spec(head), host, log=lines.append)
+    # Like an answer without its keys: noted, not blocking, and the deploy goes on.
+    assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
+    assert result["summary"].endswith(f"The live-history replay could not run ({reason}).")
+    assert f"the live-history replay could not run: {reason}" in lines
+
+
 def test_the_hosts_replay_runs_the_tool_on_the_trees_python_and_reads_its_line(tmp_path, monkeypatch):
     tree, venv = tmp_path / "tree", tmp_path / "venv"
     write(tree, {"ops/replay_live.py": "# the tool\n"})
