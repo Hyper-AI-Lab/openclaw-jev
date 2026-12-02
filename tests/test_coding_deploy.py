@@ -4278,6 +4278,29 @@ def test_a_revert_whose_openclaw_undo_fails_keeps_reverting_with_the_dist_copy(r
     assert files_in(dist) == before and not copy.exists() and not deploy.state_file("t1").exists()
 
 
+def test_a_policy_that_never_applied_forward_does_not_keep_the_revert_waiting(repos):
+    head = repos.change({"app/llm/model_policy.py": "P = 2\n", "app/a.py": "A = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+
+    class InvalidConfigHost(MainWatchingHost):
+        """openclaw.json is not JSON: the policy step fails each time, on the new tree and on the reverted one."""
+
+        def apply_openclaw_policy(self):
+            super().apply_openclaw_policy()
+            raise RuntimeError("applying OpenClaw's model policy failed: openclaw.json is not JSON")
+
+    host, lines = InvalidConfigHost(repos.live), []
+    result = deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append)
+    # The forward policy changed nothing, so the revert has nothing of OpenClaw's to undo: its failing re-apply is
+    # named, and the run ends rolled back instead of reverting until it is stuck.
+    assert result["status"] == "rolled_back" and git(repos.live, "rev-parse", "main") == result["revert"]
+    assert [c for c in host.calls if c[0] == "apply_policy"] == [("apply_policy", head),
+                                                                 ("apply_policy", result["revert"])]
+    assert "openclaw.json is not JSON" in result["error"]
+    assert "failed (applying OpenClaw's model policy failed: openclaw.json is not JSON)" in result["summary"]
+    assert "openclaw_back" not in state() and ("land", f"aura/revert-{head[:12]}", "merge") in host.calls
+
+
 def test_a_result_after_applying_keeps_the_dist_copy(repos, dist, monkeypatch):
     unit, seen = deploy_unit(monkeypatch)
     before, copy = files_in(dist), deploy.RUNS_DIR / "t1" / "openclaw-dist.before"

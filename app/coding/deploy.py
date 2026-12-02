@@ -1347,11 +1347,6 @@ def end_dist_copy(task_id: str, status: str, phase: Optional[str]) -> None:
         drop_dist_copy(task_id)
 
 
-def _touches_openclaw(paths: Iterable[str]) -> bool:
-    """Whether a change of ``paths`` runs OpenClaw's steps in its window: its model policy or its dist patches."""
-    return any(path == POLICY_SOURCE or path in PATCH_SOURCES for path in paths)
-
-
 def _copy_dist(task: str, changed: List[Tuple[str, str]], log: Callable[[str], None]) -> None:
     """Before the change, when OpenClaw's patches or their audit changed: a copy of OpenClaw's dist in the run's
     directory, which a revert restores. Patches are edits in place that nothing else undoes. A copy an earlier launch
@@ -1418,13 +1413,18 @@ def _openclaw_steps(host: Host, task: str, run: Dict[str, Any], paths: List[str]
                     log: Callable[[str], None]) -> None:
     """OpenClaw's side of the window, after the tree and the mirrors: forward, the model policy of the new tree, then
     the patches of the dist and their audit; back, the dist restored from the copy taken before the change, then the
-    policy of the reverted tree, and once both are done the run records it (``openclaw_back``, which ``_rollback``
-    set to False with the revert commit). Each runs only when the change touched its files; a failure raises, so
-    forward it is the deploy's failure, and back it keeps the run reverting (``_reverted``)."""
+    policy of the reverted tree. Each runs only when the change touched its files; a failure raises, so forward it is
+    the deploy's failure, and back it keeps the run reverting (``_reverted``) once the forward steps changed something
+    to undo. The run records that (``openclaw_back`` False) as soon as they did: once the policy returned, since it
+    writes openclaw.json only at its end, and as the patches start, since they edit the dist in place; and back, once
+    both are undone (``openclaw_back`` True)."""
     patches, policy = any(path in PATCH_SOURCES for path in paths), POLICY_SOURCE in paths
     if forward and policy:
-        log(f"applied OpenClaw's model policy (changed {host.apply_openclaw_policy()})")
+        changed = host.apply_openclaw_policy()
+        _save(task, run, openclaw_back=False)
+        log(f"applied OpenClaw's model policy (changed {changed})")
     if forward and patches:
+        _save(task, run, openclaw_back=False)
         host.patch_openclaw()
         log(f"patched and audited {OPENCLAW_DIST}")
     if not forward and patches and _dist_copy(task).is_dir():
@@ -1799,10 +1799,7 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
         revert = _git(live, "-c", "user.name=RMP deploy", "-c", "user.email=rmp@aura.local", "commit-tree",
                       f"{run['old']}^{{tree}}", "-p", head, "-m",
                       f"Revert {head[:12]}: the deploy's checks failed ({failure[:200]})").strip()
-        # OpenClaw's side is undone only once the revert window says so: until then the revert is not in place.
-        touched = _touches_openclaw(path for _, path in changes(live, run["old"], head))
-        undo = {"openclaw_back": False} if touched else {}
-        _save(task, run, revert=revert, **undo)
+        _save(task, run, revert=revert)
     revert, units = run["revert"], ", ".join(restarted) or "nothing"
     unmoved: Optional[Exception] = None
     try:
@@ -1842,8 +1839,8 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
 def _reverted(live: Path, task: str, run: Dict[str, Any]) -> bool:
     """Whether a revert window that raised left the host where the revert puts it: the live main at the revert commit
     (False when it cannot be read), the venv link at the recorded previous venv, the web backends' venv copy from
-    before the change renamed back, and OpenClaw's side undone when the change touched it (its dist restored and the
-    policy applied again, ``openclaw_back``)."""
+    before the change renamed back, and OpenClaw's side undone when the forward window changed it (its dist restored
+    and the policy applied again, ``openclaw_back``)."""
     return (_main_at(live, run["revert"]) and not _venv_moved(live, run) and not _web_venv_copy(task).exists()
             and run.get("openclaw_back") is not False)
 
