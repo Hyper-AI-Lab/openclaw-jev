@@ -4301,6 +4301,31 @@ def test_a_policy_that_never_applied_forward_does_not_keep_the_revert_waiting(re
     assert "openclaw_back" not in state() and ("land", f"aura/revert-{head[:12]}", "merge") in host.calls
 
 
+def test_the_revert_log_names_openclaws_side_and_the_replay_names_its_unregistered_types(repos):
+    head = repos.change({"app/llm/model_policy.py": "P = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+
+    class ReapplyFailingHost(FakeHost):
+        """The policy applies forward; applied again on the reverted tree, it fails."""
+
+        def apply_openclaw_policy(self):
+            changed = super().apply_openclaw_policy()
+            if self.calls[-1] != ("apply_policy", head):
+                raise RuntimeError("applying OpenClaw's model policy failed: openclaw.json is busy")
+            return changed
+
+    lines = []
+    host = ReapplyFailingHost(repos.live, checks=[{"failure": "CANARY FAIL: task failed", "canary": None}])
+    with pytest.raises(RuntimeError, match="openclaw.json is busy"):
+        deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append)
+    # Only OpenClaw's side is not back: the log line that keeps the run reverting names it.
+    assert state()["phase"] == "reverting" and git(repos.live, "rev-parse", "main") == state()["revert"]
+    assert ("the revert is not in place yet (the live main, the venv link, the web backends' venv or OpenClaw's dist "
+            "and policy); the run keeps reverting, and the next idle pass resumes it") in lines
+    # The host's replay says what the head's tree answers: its unregistered types too.
+    assert '"unregistered": {id: type}' in deploy.Host.replay.__doc__
+
+
 def test_a_result_after_applying_keeps_the_dist_copy(repos, dist, monkeypatch):
     unit, seen = deploy_unit(monkeypatch)
     before, copy = files_in(dist), deploy.RUNS_DIR / "t1" / "openclaw-dist.before"

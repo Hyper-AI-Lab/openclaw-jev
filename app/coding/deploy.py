@@ -1002,7 +1002,8 @@ class Host:
 
     def replay(self, tree: Path, *, venv: Path) -> Dict[str, Any]:
         """The running workflows replayed on ``tree``'s code, by its ``ops/replay_live.py`` on ``venv``'s python:
-        ``{"replayed": [ids], "failed": {id: error}}``, or ``{"error": why the replay could not run}``."""
+        ``{"replayed": [ids], "failed": {id: error}, "unregistered": {id: type}}``, the last naming the running
+        workflows of types the tree does not register, or ``{"error": why the replay could not run}``."""
         tool = tree / "ops" / "replay_live.py"
         if not tool.is_file():
             return {"error": f"{tree} has no ops/replay_live.py"}
@@ -1814,8 +1815,8 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
         published = _publish_revert(host, revert, head, failure, log)
         _save(task, run, published=published)
     if unmoved is not None:
-        log("the revert is not in place yet (the live main, the venv link or the web backends' venv); the run keeps "
-            "reverting, and the next idle pass resumes it")
+        log("the revert is not in place yet (the live main, the venv link, the web backends' venv or OpenClaw's dist "
+            "and policy); the run keeps reverting, and the next idle pass resumes it")
         raise unmoved
     try:
         still = host.checks(restarted, run["baseline"],
