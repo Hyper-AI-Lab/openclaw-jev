@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
-from app.coding import github, venvs, verify, workspace
+from app.coding import deploy_checks, github, venvs, verify, workspace
 from app.coding.units import CLAUDE_BIN, CODE_ROOT, CODER_USER, JOBS_DIR, MANAGED_SETTINGS, RUNS_DIR
 from app.config import OPENCLAW_HOME, _read_settings_file
 from app.production import coding_readiness
@@ -883,7 +883,8 @@ class Host:
     """What a self-deploy does to this machine; tests replace it.
 
     ``checks`` returns ``{"failure": None or what failed, "canary": "ok" or "skipped"}``, and once they passed,
-    ``new_failing``: the readiness checks failing now that were absent or a warning in the baseline.
+    ``new_failing``: the readiness checks failing now that were absent or a warning in the baseline, and for a skipped
+    canary ``canary_reason``: "Aura was busy", or "inconclusive: <its line>".
     """
 
     def __init__(self, live: Path = LIVE_REPO, repo: Optional[str] = None):
@@ -1728,7 +1729,15 @@ def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     old, head, restarted = run["old"], run["head"], run["affected"]
     _prune_venvs(host, run, log)
     drop_web_venv_copy(task)
-    canary = "the canary passed" if checked["canary"] == "ok" else "the canary was skipped because Aura was busy"
+    # A skipped canary never fails the deploy: Aura was busy, or it was inconclusive (its task lost the canary slot,
+    # or another canary held the canary lock), as its reason says.
+    reason = checked.get("canary_reason")
+    if checked["canary"] == "ok":
+        canary = "the canary passed"
+    elif reason and reason.startswith(deploy_checks.INCONCLUSIVE):
+        canary = f"the canary was inconclusive ({reason.removeprefix(deploy_checks.INCONCLUSIVE)})"
+    else:
+        canary = "the canary was skipped because Aura was busy"
     new_failing = checked.get("new_failing") or []
     tightened = (f" New or tightened readiness checks fail on this host: {', '.join(new_failing)}; they did not count "
                  "against the deploy." if new_failing else "")
@@ -1736,8 +1745,8 @@ def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     installs = (f" Files under {UNIT_DIR} changed ({', '.join(units)}): the deploy does not install them; an "
                 "operator reviews them, runs ops/install_units.py, then --apply --head with the sha it printed, in "
                 "an idle window." if units else "")
-    return {"status": "deployed", **_shipped(host, run), "canary": checked["canary"], "units": units,
-            "new_failing": new_failing,
+    return {"status": "deployed", **_shipped(host, run), "canary": checked["canary"],
+            **({"canary_reason": reason} if reason else {}), "units": units, "new_failing": new_failing,
             "summary": f"Deployed {head[:12]} to main. Restarted {', '.join(restarted) or 'nothing'}; health and "
             f"readiness passed and {canary}.{tightened}{_replay_note(run)}{installs}"}
 

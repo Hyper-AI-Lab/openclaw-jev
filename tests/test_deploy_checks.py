@@ -17,8 +17,8 @@ LIVE = Path("/nonexistent/live")
 @pytest.fixture
 def probes(monkeypatch):
     """``run``'s probes: RMP's health and the gateway answer as ``ok`` says (by URL), readiness reports ``report`` (an
-    exception in it is raised), and the canary answers ``canary``."""
-    seen = {"ok": {}, "report": {}, "canary": "ok", "waits": []}
+    exception in it is raised), and the canary answers ``canary``, (outcome, reason)."""
+    seen = {"ok": {}, "report": {}, "canary": ("ok", None), "waits": []}
 
     def wait_ok(url, seconds):
         seen["waits"].append((url, seconds))
@@ -93,12 +93,12 @@ def test_a_baseline_the_deploy_code_before_this_one_recorded_compares_as_it_did(
 
 @pytest.fixture
 def canary_runs(monkeypatch):
-    """canary.sh's runs: each answers the next of ``outputs`` (an exception in it is raised); each argv, cwd, timeout
-    and the sentinel switch it was run with are recorded, and the waits between runs."""
+    """canary.sh's runs: each answers the next of ``outputs`` (an exception in it is raised); each argv, cwd, timeout,
+    the sentinel switch and the caller it was run with are recorded, and the waits between runs."""
     seen = {"outputs": [], "runs": [], "sleeps": []}
 
     def run(argv, *, cwd, capture_output, text, timeout, env):
-        seen["runs"].append((argv, cwd, timeout, env.get("RMP_CANARY_SKIP_SENTINEL")))
+        seen["runs"].append((argv, cwd, timeout, env.get("RMP_CANARY_SKIP_SENTINEL"), env.get("RMP_CANARY_CALLER")))
         output = seen["outputs"].pop(0)
         if isinstance(output, BaseException):
             raise output
@@ -117,9 +117,9 @@ def canary_runs(monkeypatch):
      "CANARY ERROR: the canary did not finish (FileNotFoundError: [Errno 2] No such file or directory)")])
 def test_the_canary_returns_a_line_on_a_timeout(canary_runs, error, line):
     canary_runs["outputs"] = [error]
-    assert deploy_checks.canary(LIVE) == line
+    assert deploy_checks.canary(LIVE) == (line, None)
     assert canary_runs["runs"] == [(["bash", str(LIVE / "ops" / "canary.sh")], LIVE, deploy_checks.CANARY_TIMEOUT_SEC,
-                                    "1")]
+                                    "1", "deploy")]
 
 
 def test_the_checks_never_raise(probes, monkeypatch):
@@ -202,18 +202,20 @@ def test_waiting_for_ok_gives_up_at_its_deadline(clock):
 
 def test_the_canary_passes(canary_runs):
     canary_runs["outputs"] = ["CANARY OK\n"]
-    assert deploy_checks.canary(LIVE) == "ok" and len(canary_runs["runs"]) == 1 and canary_runs["sleeps"] == []
+    assert deploy_checks.canary(LIVE) == ("ok", None) and canary_runs["sleeps"] == []
+    # As the deploy's caller, without the sentinel.
+    assert [run[3:] for run in canary_runs["runs"]] == [("1", "deploy")]
 
 
 def test_a_skipped_canary_is_tried_again_and_then_passes(canary_runs):
     canary_runs["outputs"] = ["CANARY SKIP: 1 active user task(s) — deferring hourly canary\n", "CANARY OK\n"]
-    assert deploy_checks.canary(LIVE) == "ok"
+    assert deploy_checks.canary(LIVE) == ("ok", None)
     assert len(canary_runs["runs"]) == 2 and canary_runs["sleeps"] == [deploy_checks.CANARY_WAIT_SEC]
 
 
 def test_a_canary_skipped_every_time_is_skipped(canary_runs):
     canary_runs["outputs"] = ["CANARY SKIP: 1 active user task(s)\n"] * deploy_checks.CANARY_TRIES
-    assert deploy_checks.canary(LIVE) == "skipped"
+    assert deploy_checks.canary(LIVE) == ("skipped", "Aura was busy")
     assert len(canary_runs["runs"]) == deploy_checks.CANARY_TRIES
     assert canary_runs["sleeps"] == [deploy_checks.CANARY_WAIT_SEC] * deploy_checks.CANARY_TRIES
 
@@ -224,7 +226,26 @@ def test_a_canary_skipped_every_time_is_skipped(canary_runs):
     ("curl: (7) Failed to connect\n", "the canary exited 1")])
 def test_a_failing_canary_returns_its_line(canary_runs, output, line):
     canary_runs["outputs"] = [output]
-    assert deploy_checks.canary(LIVE) == line and len(canary_runs["runs"]) == 1
+    assert deploy_checks.canary(LIVE) == (line, None) and len(canary_runs["runs"]) == 1
+
+
+def test_an_inconclusive_canary_is_tried_again_and_then_passes(canary_runs):
+    canary_runs["outputs"] = ["Canary task created: x\nCANARY INCONCLUSIVE: task compensated\n", "CANARY OK\n"]
+    assert deploy_checks.canary(LIVE) == ("ok", None)
+    assert len(canary_runs["runs"]) == 2 and canary_runs["sleeps"] == [deploy_checks.CANARY_WAIT_SEC]
+
+
+@pytest.mark.parametrize("last, reason", [
+    ("CANARY INCONCLUSIVE: task compensated\n", "inconclusive: CANARY INCONCLUSIVE: task compensated"),
+    ("CANARY INCONCLUSIVE: another canary held the canary lock\n",
+     "inconclusive: CANARY INCONCLUSIVE: another canary held the canary lock"),
+    ("CANARY SKIP: 1 active user task(s)\n", "Aura was busy")])
+def test_a_canary_that_never_ran_to_its_end_is_skipped_with_its_last_reason(canary_runs, last, reason):
+    earlier = ["CANARY INCONCLUSIVE: task cancelled\n", "CANARY SKIP: 1 active user task(s)\n"]
+    canary_runs["outputs"] = earlier * 2 + [last]
+    assert deploy_checks.canary(LIVE) == ("skipped", reason)
+    assert len(canary_runs["runs"]) == deploy_checks.CANARY_TRIES
+    assert canary_runs["sleeps"] == [deploy_checks.CANARY_WAIT_SEC] * deploy_checks.CANARY_TRIES
 
 
 def test_rmp_that_does_not_come_back_fails_the_checks(probes):
@@ -271,10 +292,14 @@ def test_a_readiness_report_that_fails_fails_the_checks(probes):
 
 
 @pytest.mark.parametrize("canary, result", [
-    ("ok", {"failure": None, "canary": "ok", "new_failing": []}),
-    ("skipped", {"failure": None, "canary": "skipped", "new_failing": []}),
-    ("CANARY FAIL: task failed", {"failure": "CANARY FAIL: task failed", "canary": None}),
-    ("CANARY ERROR: the canary did not finish (TimeoutExpired: x)",
+    (("ok", None), {"failure": None, "canary": "ok", "new_failing": []}),
+    (("skipped", "Aura was busy"),
+     {"failure": None, "canary": "skipped", "canary_reason": "Aura was busy", "new_failing": []}),
+    (("skipped", "inconclusive: CANARY INCONCLUSIVE: task compensated"),
+     {"failure": None, "canary": "skipped", "canary_reason": "inconclusive: CANARY INCONCLUSIVE: task compensated",
+      "new_failing": []}),
+    (("CANARY FAIL: task failed", None), {"failure": "CANARY FAIL: task failed", "canary": None}),
+    (("CANARY ERROR: the canary did not finish (TimeoutExpired: x)", None),
      {"failure": "CANARY ERROR: the canary did not finish (TimeoutExpired: x)", "canary": None})])
 def test_the_canary_decides_once_readiness_passed(probes, canary, result):
     probes["report"], probes["canary"] = {"telemetry": "pass"}, canary

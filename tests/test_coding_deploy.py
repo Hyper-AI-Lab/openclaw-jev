@@ -2438,13 +2438,13 @@ def test_a_removed_run_state_is_never_recreated(repos):
 def readiness(monkeypatch):
     """The real checks after a deploy (``deploy_checks.run``), with RMP's health and the gateway answering, readiness
     reporting ``after`` (set by the test) once the change is live, and the canary passing unless ``canaries`` holds
-    its lines, in turn."""
+    its failure lines, in turn."""
     from app.coding import deploy_checks
 
     seen = SimpleNamespace(after={}, canaries=[])
     monkeypatch.setattr(deploy_checks, "_wait_ok", lambda url, seconds: True)
     monkeypatch.setattr(deploy_checks, "readiness_report", lambda: dict(seen.after))
-    monkeypatch.setattr(deploy_checks, "canary", lambda live: seen.canaries.pop(0) if seen.canaries else "ok")
+    monkeypatch.setattr(deploy_checks, "canary", lambda live: (seen.canaries.pop(0) if seen.canaries else "ok", None))
     return seen
 
 
@@ -2534,6 +2534,42 @@ def test_a_canary_that_times_out_in_both_checks_still_publishes_the_revert(repos
     timeout = "Command '['bash', 'ops/canary.sh']' timed out after 600 seconds"
     assert f"the checks still fail: the checks failed ({timeout})" in result["summary"]
     assert git(repos.live, "rev-parse", "main") == result["revert"] == git(repos.origin, "rev-parse", "main")
+
+
+def test_a_lost_canary_slot_neither_rolls_back_nor_opens_a_revert(repos, monkeypatch):
+    from app.coding import deploy_checks
+
+    class RealChecksHost(FakeHost):
+        """Runs the deploy's own checks on the live tree: their waits, readiness and pauses are the test's fakes, and
+        the tree's canary.sh runs for real."""
+
+        def checks(self, restarted, baseline, *, ignore=()):
+            self.calls.append(("checks", tuple(restarted)))
+            return deploy.Host.checks(self, restarted, baseline, ignore=ignore)
+
+    callers = repos.tmp / "callers.log"
+    monkeypatch.setenv("CANARY_CALLERS", str(callers))
+    # The head's canary loses the canary slot every time: its task is compensated.
+    head = merged_on_github(repos, {"app/a.py": "A = 2\n", "ops/canary.sh": (
+        'printf "%s\\n" "$RMP_CANARY_CALLER" >> "$CANARY_CALLERS"\necho "CANARY INCONCLUSIVE: task compensated"\n'
+        "exit 3\n")})
+    monkeypatch.setattr(deploy_checks, "_wait_ok", lambda url, seconds: True)
+    monkeypatch.setattr(deploy_checks, "readiness_report", lambda: {"telemetry": "fail"})
+    pauses = []
+    # The checks' pauses between canary tries are recorded instead of slept; only deploy_checks sees the change.
+    monkeypatch.setattr(deploy_checks, "time", SimpleNamespace(sleep=pauses.append))
+    host = RealChecksHost(repos.live)
+    result = deploy.self_deploy(main_spec(head), host, log=lambda m: None)
+    # Deployed, its canary recorded skipped with the reason; no revert, no pull request.
+    assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
+    assert result["canary"] == "skipped"
+    assert result["canary_reason"] == "inconclusive: CANARY INCONCLUSIVE: task compensated"
+    assert ("health and readiness passed and the canary was inconclusive (CANARY INCONCLUSIVE: task compensated)."
+            in result["summary"])
+    assert not [c for c in host.calls if c[0] == "land"] and git(repos.origin, "rev-parse", "main") == head
+    # Each of its tries ran as the deploy's caller.
+    assert callers.read_text().splitlines() == ["deploy"] * deploy_checks.CANARY_TRIES
+    assert pauses == [deploy_checks.CANARY_WAIT_SEC] * deploy_checks.CANARY_TRIES
 
 
 class FailingBack(FakeHost):

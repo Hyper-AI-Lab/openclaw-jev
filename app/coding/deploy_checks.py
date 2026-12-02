@@ -8,7 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 RMP = "http://127.0.0.1:8000"
 GATEWAY_READY = "http://127.0.0.1:18789/readyz"
@@ -16,6 +16,8 @@ WEB_HEALTH = "http://127.0.0.1:8791/health"
 CANARY_TRIES = 5
 CANARY_WAIT_SEC = 30
 CANARY_TIMEOUT_SEC = 600
+# How the reason of a skipped canary begins when its last try was inconclusive.
+INCONCLUSIVE = "inconclusive: "
 
 
 def _status(url: str, timeout: float = 10) -> int:
@@ -47,30 +49,41 @@ def readiness_report() -> Dict[str, str]:
     return {check.get("name"): check.get("status") for check in report.get("checks") or []}
 
 
-def canary(live: Path) -> str:
-    """"ok", "skipped" while user tasks keep the canary from running, or the failure line. It runs without the
-    sentinel, whose recovery canary would outlast ``CANARY_TIMEOUT_SEC``; a canary that does not finish within it, or
-    cannot start, is a "CANARY ERROR" line."""
+def canary(live: Path) -> Tuple[str, Optional[str]]:
+    """The canary as the deploy's caller, as (outcome, reason): ("ok", None); ("skipped", why) when no try ran it to
+    the end, by the last try: "Aura was busy" while user tasks kept it from running, or "inconclusive: <its line>" when
+    its task lost the canary slot or another canary held the canary lock; or (the failure line, None). A skipped or
+    inconclusive try is tried again. It runs without the sentinel, whose recovery canary would outlast
+    ``CANARY_TIMEOUT_SEC``; a canary that does not finish within it, or cannot start, is a "CANARY ERROR" line."""
+    reason = None
     for _ in range(CANARY_TRIES):
         try:
             run = subprocess.run(["bash", str(live / "ops" / "canary.sh")], cwd=live, capture_output=True, text=True,
-                                 timeout=CANARY_TIMEOUT_SEC, env={**os.environ, "RMP_CANARY_SKIP_SENTINEL": "1"})
+                                 timeout=CANARY_TIMEOUT_SEC,
+                                 env={**os.environ, "RMP_CANARY_SKIP_SENTINEL": "1", "RMP_CANARY_CALLER": "deploy"})
         except (subprocess.TimeoutExpired, OSError) as exc:
-            return f"CANARY ERROR: the canary did not finish ({type(exc).__name__}: {exc})"
+            return f"CANARY ERROR: the canary did not finish ({type(exc).__name__}: {exc})", None
         if "CANARY OK" in run.stdout:
-            return "ok"
-        if "CANARY SKIP" not in run.stdout:
-            return next((line for line in run.stdout.splitlines() if line.startswith("CANARY")), f"the canary exited {run.returncode}")
+            return "ok", None
+        lines = [line for line in run.stdout.splitlines() if line.startswith("CANARY")]
+        inconclusive = next((line for line in lines if line.startswith("CANARY INCONCLUSIVE")), None)
+        if inconclusive:
+            reason = f"{INCONCLUSIVE}{inconclusive}"
+        elif "CANARY SKIP" in run.stdout:
+            reason = "Aura was busy"
+        else:
+            return next(iter(lines), f"the canary exited {run.returncode}"), None
         time.sleep(CANARY_WAIT_SEC)
-    return "skipped"
+    return "skipped", reason
 
 
 def run(live: Path, restarted: Iterable[str], baseline: Union[Dict[str, str], List[str]], *,
         ignore: Iterable[str] = ()) -> Dict[str, Any]:
-    """``failure`` is None when everything passed. Readiness is compared like with like with ``baseline``, the report
-    taken before the change: a check that passed then and fails now fails the deploy; one that fails now and was absent
-    or a warning then (a check the change adds or tightens) is listed in ``new_failing`` and never fails it; one that
-    failed then too is ignored, and so is every name in ``ignore``.
+    """``failure`` is None when everything passed, and a canary skipped then (``canary``) gives its
+    ``canary_reason``. Readiness is compared like with like with ``baseline``, the report taken before the change: a
+    check that passed then and fails now fails the deploy; one that fails now and was absent or a warning then (a check
+    the change adds or tightens) is listed in ``new_failing`` and never fails it; one that failed then too is ignored,
+    and so is every name in ``ignore``.
 
     A run's state from the deploy code before this one holds the names failing then as a list; every other check counts
     as passed then, as that code compared. It never raises: an error is a failure."""
@@ -92,10 +105,10 @@ def run(live: Path, restarted: Iterable[str], baseline: Union[Dict[str, str], Li
         regressions = [name for name in failing if baseline.get(name) == "pass"]
         if regressions:
             return {"failure": f"readiness checks failed: {', '.join(regressions)}", "canary": None}
-        result = canary(live)
-        if result not in ("ok", "skipped"):
-            return {"failure": result, "canary": None}
-        return {"failure": None, "canary": result,
+        outcome, reason = canary(live)
+        if outcome not in ("ok", "skipped"):
+            return {"failure": outcome, "canary": None}
+        return {"failure": None, "canary": outcome, **({"canary_reason": reason} if reason else {}),
                 "new_failing": [name for name in failing if baseline.get(name, "warn") == "warn"]}
     except Exception as exc:
         return {"failure": f"the checks failed ({exc})", "canary": None}
