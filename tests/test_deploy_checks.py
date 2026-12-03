@@ -291,6 +291,24 @@ def test_a_readiness_report_that_fails_fails_the_checks(probes):
         "failure": "the readiness report failed ([Errno 104] Connection reset by peer)", "canary": None}
 
 
+def test_a_canary_compensated_on_every_try_fails(canary_runs):
+    compensated = "Canary task created: x\nCANARY INCONCLUSIVE: task compensated\n"
+    canary_runs["outputs"] = [compensated] * deploy_checks.CANARY_TRIES
+    assert deploy_checks.canary(LIVE) == ("CANARY FAIL: the canary's task was compensated on all 5 tries", None)
+    assert len(canary_runs["runs"]) == deploy_checks.CANARY_TRIES
+    assert canary_runs["sleeps"] == [deploy_checks.CANARY_WAIT_SEC] * deploy_checks.CANARY_TRIES
+
+
+@pytest.mark.parametrize("last, reason", [
+    ("CANARY SKIP: 1 active user task(s)\n", "Aura was busy"),
+    ("CANARY INCONCLUSIVE: another canary held the canary lock\n",
+     "inconclusive: CANARY INCONCLUSIVE: another canary held the canary lock")], ids=["skipped", "kept waiting"])
+def test_a_canary_compensated_then_skipped_or_kept_waiting_is_skipped(canary_runs, last, reason):
+    canary_runs["outputs"] = ["CANARY INCONCLUSIVE: task compensated\n"] * (deploy_checks.CANARY_TRIES - 1) + [last]
+    assert deploy_checks.canary(LIVE) == ("skipped", reason)
+    assert len(canary_runs["runs"]) == deploy_checks.CANARY_TRIES
+
+
 @pytest.mark.parametrize("canary, result", [
     (("ok", None), {"failure": None, "canary": "ok", "new_failing": []}),
     (("skipped", "Aura was busy"),
