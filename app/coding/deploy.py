@@ -1691,8 +1691,8 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
 @contextmanager
 def _canary_held(host: Host, log: Callable[[str], None]) -> Iterator[Optional[ExitStack]]:
     """The host canary lock for a forward switch window, taken within ``CANARY_LOCK_WAIT_SEC``: the stack that holds
-    it, which the window closes once the units started (``_change``), so that the checks' own canary can take it; None,
-    logged as waiting, when another canary kept it."""
+    it, ``canary_lock``, which the window closes once the units started (``_change``), so that the checks' own canary
+    can take it; None, logged as waiting, when another canary kept it."""
     with ExitStack() as stack:
         if not stack.enter_context(host.hold(CANARY_LOCK, CANARY_LOCK_WAIT_SEC)):
             log(f"waiting: {CANARY_LOCK} stayed held for {CANARY_LOCK_WAIT_SEC} s by another canary")
@@ -1713,8 +1713,8 @@ def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
     if not reserved:
         log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
             "for the change")
-    with _canary_held(host, log) if reserved else nullcontext() as canary:
-        if canary is None or not _idle(host, log):
+    with _canary_held(host, log) if reserved else nullcontext() as canary_lock:
+        if canary_lock is None or not _idle(host, log):
             if run.get("phase") == "applying" and not _venv_moved(host.live, run):
                 _save(task, run, phase=_before_applying(run))
             return None
@@ -1724,7 +1724,7 @@ def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
             # In the log too, so a plan whose state is lost later is still on record.
             log(f"venv plan: target {plan['target']}, previous {plan['previous']}"
                 + (f", adopt {plan['adopt']}" if plan["adopt"] else ""))
-        return _change(host, task, run, log, canary)
+        return _change(host, task, run, log, canary_lock)
 
 
 def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
@@ -1741,8 +1741,8 @@ def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     if phase in ("applying", "merged", "restarted") and now == run["head"]:
         if phase == "restarted":
             return _change(host, task, run, log)
-        with _canary_held(host, log) as canary:
-            return None if canary is None else _change(host, task, run, log, canary)
+        with _canary_held(host, log) as canary_lock:
+            return None if canary_lock is None else _change(host, task, run, log, canary_lock)
     if phase == "reverting" and now in (run["head"], run.get("revert")):
         return _rollback(host, task, run, log)
     _start_again(host, task, run["affected"], log)
@@ -1761,18 +1761,18 @@ def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
 
 
 def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None],
-            canary: Optional[ExitStack] = None) -> Optional[Dict[str, Any]]:
+            canary_lock: Optional[ExitStack] = None) -> Optional[Dict[str, Any]]:
     """The switch window (unless the run restarted its units already), then the checks: the result, or None while the
-    API's drain found a task. ``canary`` holds the host canary lock for the window and is closed once the window is
-    left, before the checks run their own canary. A failure once the tree moved is a rollback; one before it is
+    API's drain found a task. ``canary_lock`` holds the host canary lock for the window and is closed once the window
+    is left, before the checks run their own canary. A failure once the tree moved is a rollback; one before it is
     raised."""
     try:
         if run["phase"] != "restarted":
             try:
                 moved = _switch(host, task, run, "forward", log)
             finally:
-                if canary is not None:
-                    canary.close()
+                if canary_lock is not None:
+                    canary_lock.close()
             if moved is None:
                 return None
         checked = host.checks(run["affected"], run["baseline"])
