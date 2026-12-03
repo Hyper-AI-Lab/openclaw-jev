@@ -4313,6 +4313,48 @@ def test_a_revert_whose_openclaw_undo_fails_keeps_reverting_with_the_dist_copy(r
     assert files_in(dist) == before and not copy.exists() and not deploy.state_file("t1").exists()
 
 
+@pytest.mark.parametrize("fails", ["the checks", "the patch"])
+def test_a_patch_only_revert_whose_restore_fails_keeps_reverting_with_the_dist_copy(repos, dist, monkeypatch, fails):
+    unit, seen = deploy_unit(monkeypatch)
+    before, copy, path = files_in(dist), deploy.RUNS_DIR / "t1" / "openclaw-dist.before", deploy.spec_file("t1")
+    # Only the patches change: no policy step marks OpenClaw's side, so the patch step's own mark is what counts.
+    head = repos.change({"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
+    deploy.queue(reviewed(repos, head=head))
+    real_restore, armed = deploy.restore_tree, [True]
+
+    def restore(copied, target):
+        if armed:
+            armed.clear()
+            raise OSError(28, "No space left on device")
+        return real_restore(copied, target)
+
+    monkeypatch.setattr(deploy, "restore_tree", restore)
+    # The patch edits the dist, then the checks fail, or the patch step itself fails after its edits.
+    if fails == "the checks":
+        host = MainWatchingHost(repos.live, patch=patching,
+                                checks=[{"failure": "CANARY FAIL: task failed", "canary": None}])
+    else:
+        host = MainWatchingHost(repos.live, patch=patching, patch_failure=RuntimeError(
+            "patching OpenClaw failed: ERROR: required patch missing after apply: hook-persistence"))
+    monkeypatch.setattr(deploy, "Host", lambda: host)
+    assert unit.main(str(path)) == 1
+    run = state()
+    # The tree is back and the revert published, but the dist is still patched: the run keeps reverting, an escape is
+    # counted, nothing is recorded, and the copy of the dist stays.
+    assert run["phase"] == "reverting" and run["openclaw_back"] is False and run["escapes"] == 1
+    assert run["published"]["status"] == "merged" and git(repos.live, "rev-parse", "main") == run["revert"]
+    assert files_in(copy) == before != files_in(dist) and not path.with_name("result.json").exists()
+
+    # The next pass resumes the revert window: the dist is restored, with no new publish.
+    host = MainWatchingHost(repos.live)
+    monkeypatch.setattr(deploy, "Host", lambda: host)
+    assert unit.main(str(path)) == 1
+    result = json.loads(path.with_name("result.json").read_text())
+    assert result["status"] == "rolled_back" and result["revert_pr"] == run["published"]
+    assert not [c for c in host.calls if c[0] == "land"]
+    assert files_in(dist) == before and not copy.exists() and not deploy.state_file("t1").exists()
+
+
 def test_a_policy_that_never_applied_forward_does_not_keep_the_revert_waiting(repos):
     head = repos.change({"app/llm/model_policy.py": "P = 2\n", "app/a.py": "A = 2\n"})
     deploy.queue(reviewed(repos, head=head))
