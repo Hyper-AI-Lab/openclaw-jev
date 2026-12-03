@@ -329,9 +329,10 @@ def _default_pin(live: Path, commit: str) -> Optional[Dict[str, Any]]:
     with ``ast`` as Python leaves it at import: the last module-level ``DEFAULT_CODING = {...}``. The commit's code is
     never imported. None when it cannot be read that way: no such file, one that does not parse, a last module-level
     assignment that is not a dict literal or spreads another dict into it, no literal string ``claude_version`` in it,
-    or anything else that may change ``DEFAULT_CODING``: another binding of the name (inside a block or a function, an
-    augmented assignment, a ``del``, an import), an item assigned or deleted, or a method that changes a dict called on
-    it."""
+    or one of these forms that may change ``DEFAULT_CODING``: another binding of the name (inside a block or a
+    function, an augmented assignment, a ``del``, an import), an item assigned or deleted, or a method that changes a
+    dict called on the name itself. Changes through another name are not seen: an alias of the dict, or a call that
+    changes the dict it is given."""
     try:
         module = ast.parse(_git_bytes(live, "show", f"{commit}:{CLAUDE_PIN_SOURCE}"))
         last, assignments = None, set()
