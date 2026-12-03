@@ -26,13 +26,14 @@ def _executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _fakes(tmp_path: Path, answer: dict, failing: str = "") -> dict:
+def _fakes(tmp_path: Path, answer: dict, failing: str = "", inspected: dict = None) -> dict:
     """A root whose venv's python and a curl and sleep first on PATH are fakes, and a canary lock, all under
     ``tmp_path``; the environment that points a canary script at them, each asserted to resolve there first. Every
-    GET /tasks/{id} answers ``answer``. The skip checks print 0; each call of the venv's python is logged in
-    ``python.log``, and one whose code holds ``failing`` exits 1; write_health_canary_result logs the call it was given
-    in ``results.log``; the sentinel logs whether it could take the canary lock in ``lock.log``, and so does each poll,
-    at which the canary holds it."""
+    GET answers ``answer`` (the task, and the memory canary's context). The skip checks print 0; each call of the venv's
+    python is logged in ``python.log``, and one whose code holds ``failing`` exits 1; write_health_canary_result logs
+    the call it was given in ``results.log``; the memory canary's transcript inspection answers ``inspected``; the
+    sentinel logs whether it could take the canary lock in ``lock.log``, and so does each GET, at which the canary
+    holds it."""
     tmp_path.mkdir(exist_ok=True)
     root, lock, held = tmp_path / "rmp", tmp_path / "canary.lock", tmp_path / "lock.log"
     (root / "venv" / "bin").mkdir(parents=True)
@@ -46,6 +47,8 @@ if [[ "$1" == "-m" ]]; then
   WHO=sentinel; {probe}
 elif [[ "$2" == *"write_health_canary_result("* ]]; then
   grep -F 'write_health_canary_result(' <<< "$2" >> {tmp_path / "results.log"}
+elif [[ "$2" == *"inspect_memory_canary_transcript("* ]]; then
+  cat {tmp_path / "inspected.json"}
 else
   echo 0
 fi
@@ -54,11 +57,14 @@ fi
     fakes.mkdir()
     reply = tmp_path / "task.json"
     reply.write_text(json.dumps(answer))
+    (tmp_path / "inspected.json").write_text(json.dumps(inspected or {}))
+    # canary.sh asks for the HTTP code after the body; the memory canary reads the body alone.
     _executable(fakes / "curl", f"""
 printf '%s\\n' "$*" >> {tmp_path / "curl.log"}
 case "$*" in
   *"-X POST"*/cancel*) ;;
-  *"-X POST"*) printf '{{"task_id": "{TASK_ID}"}}\\n200' ;;
+  *"-X POST"*"%{{http_code}}"*|*"%{{http_code}}"*"-X POST"*) printf '{{"task_id": "{TASK_ID}"}}\\n200' ;;
+  *"-X POST"*) printf '{{"task_id": "{TASK_ID}"}}' ;;
   *) WHO=poll; {probe}; cat {reply} ;;
 esac
 """)
@@ -230,3 +236,20 @@ def test_the_memory_canary_skips_while_another_canary_runs(tmp_path):
     assert _logged(tmp_path, "curl.log") == []
     marks = [call for call in _python_calls(tmp_path) if call.startswith("maybe_mark_memory_canary_deferred(")]
     assert marks == ["maybe_mark_memory_canary_deferred(reason='another_canary', active_users=0)"]
+
+
+@pytest.mark.parametrize("status, inspected, line", [
+    ("failed", {}, "CANARY FAIL: task status=failed"),
+    ("completed", {"search_bad": 1}, "CANARY FAIL: workspace memory_search dominance"),
+    ("completed", {"has_transcript": 0}, "CANARY INCONCLUSIVE: dispatch completed but transcript missing"),
+    ("completed", {"has_transcript": 1, "memory_ok": 0, "prompt_ok": 1},
+     "CANARY UNPROVEN: completed but memory_ok=0 prompt_ok=1")],
+    ids=["not completed", "search dominance", "no transcript", "unproven"])
+def test_the_memory_canary_releases_the_lock_before_each_sentinel_call(tmp_path, status, inspected, line):
+    # The script reads its root from the environment, so it reaches the fakes, never the live checkout.
+    assert 'RMP_ROOT="${RMP_ROOT:-/root/.openclaw/rmp}"' in MEMORY_SCRIPT.read_text()
+    env = {**_fakes(tmp_path, {"status": status}, inspected=inspected), "RMP_CANARY_SKIP_SENTINEL": "0"}
+    run = subprocess.run(["bash", str(MEMORY_SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 1 and line in run.stdout, run.stdout + run.stderr
+    # Held while it polls its task and reads its memory context; free for its sentinel, whose recovery canary takes it.
+    assert _logged(tmp_path, "lock.log") == ["poll held", "poll held", "sentinel free"]
