@@ -1591,7 +1591,8 @@ def _main_at(live: Path, commit: str) -> bool:
 
 def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] = print) -> Optional[Dict[str, Any]]:
     """The deploy unit's work. Returns the result to record, or None while the run waits: the code-reload lock stayed
-    held, less than ``APPLY_RESERVE_SEC`` of the unit's time is left, or a user task was active (or the idle count
+    held, less than ``APPLY_RESERVE_SEC`` of the unit's time is left, another canary kept the host canary lock for
+    ``CANARY_LOCK_WAIT_SEC`` (before a first window or a resumed one), or a user task was active (or the idle count
     failed) at the final check; the run then keeps its state, and the launcher's next pass tries again.
 
     ``source`` "github" deploys the spec's ``head``, a commit of GitHub's main that CI passed: one the live main already
