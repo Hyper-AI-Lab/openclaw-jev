@@ -1,7 +1,7 @@
 """The tracked unit directory, ops/systemd/: every RMP unit of this host has its file there and nowhere else, each file
 has its sections, every timer is enabled, no key sync can block a start, the backup is bounded and ordered and alerts
-when it fails, the canaries and the sentinel skip while the code-reload lock is held, and no code names a retired unit.
-Reads repo files only, never git."""
+when it fails, the canaries and the sentinel skip while the code-reload lock is held and are bounded, and no code names
+a retired unit. Reads repo files only, never git."""
 import os
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -209,6 +209,21 @@ def test_the_canaries_and_the_sentinel_skip_while_the_code_reload_lock_is_held()
         keys = [key for key, _ in _sections(name)["Service"]]
         assert keys[keys.index("Type") + 1] == "ExecCondition", name
         assert dict(_sections(name)["Service"])["Type"] == "oneshot", name
+
+
+# How long each of them may run: at the limit systemd stops the service's whole control group, so no canary holds the
+# host canary lock longer. Each is at least 2.5 times the service's longest run in the host's journal.
+START_LIMITS = {"rmp-canary.service": "30min", "rmp-memory-canary.service": "45min",
+                "rmp-canary-sentinel.service": "30min"}
+
+
+def test_the_canaries_and_the_sentinel_are_bounded():
+    assert sorted(START_LIMITS) == sorted(SKIP_WHILE_RELOADING)
+    for name, limit in START_LIMITS.items():
+        service = _sections(name)["Service"]
+        keys = [key for key, _ in service]
+        assert [value for key, value in service if key == "TimeoutStartSec"] == [limit], name
+        assert keys[keys.index("ExecCondition") + 1] == "TimeoutStartSec", name
 
 
 def test_no_code_names_a_retired_unit():
