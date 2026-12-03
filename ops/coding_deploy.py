@@ -191,7 +191,7 @@ def checked_in(spec_path: str, spec: dict, run: dict, postpone: bool) -> int:
         except (Exception, deploy.Interrupted) as exc:
             return stopped(spec_path, spec, exc, lambda: host.hold(deploy.CODE_RELOAD_LOCK, 0))
         if result is None:
-            log("the run stays queued; the launcher's next pass tries again")
+            log("the run keeps its state; the launcher's next pass tries again")
             return 0
         with host.hold(deploy.CODE_RELOAD_LOCK, 0) as held:
             if not held:
