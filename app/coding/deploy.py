@@ -1199,18 +1199,36 @@ def _build_venv(host: Host, task: str, head: str, changed: List[Tuple[str, str]]
     return target
 
 
+def _text(word: Any) -> bool:
+    """Whether ``word`` is a string the deploy's log and result can write: a str that encodes as UTF-8, so one with no
+    lone surrogate, which JSON can carry."""
+    if not isinstance(word, str):
+        return False
+    try:
+        word.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _replay_answer(answer: Any, mappings: Tuple[str, ...] = ("failed",)) -> Dict[str, Any]:
     """A replay's answer as ``_replay_live`` reads it: ``{"error": ...}`` as it is, else ``replayed``, a list of ids,
     and ``mappings``, each a dict: ``failed``, ids with their errors, and from the head's tree ``unregistered``, the
-    running workflows of types it does not register; every id, error and type a string. Any other answer could not come
+    running workflows of types it does not register, checked the same way wherever an answer has it. Every id, error and
+    type, and an error answer's error, must be a string the log can write (``_text``). Any other answer could not come
     from a replay that ran: it is an error."""
     if isinstance(answer, dict) and "error" in answer:
-        return answer
+        if _text(answer["error"]):
+            return answer
+        return {"error": f"the replay's error is not a string ({str(answer)[:100]})"}
+    # The live tree's answer names its unregistered workflows too, and the log writes them.
+    if isinstance(answer, dict) and "unregistered" in answer and "unregistered" not in mappings:
+        mappings = (*mappings, "unregistered")
     if not (isinstance(answer, dict) and isinstance(answer.get("replayed"), list) and all(
             isinstance(answer.get(key), dict) for key in mappings)):
         return {"error": f"the replay's answer lacks one of {', '.join(('replayed', *mappings))} ({str(answer)[:100]})"}
     words = [*answer["replayed"], *(word for key in mappings for pair in answer[key].items() for word in pair)]
-    if not all(isinstance(word, str) for word in words):
+    if not all(_text(word) for word in words):
         return {"error": f"the replay's answer holds an id, error or type that is not a string ({str(answer)[:100]})"}
     return answer
 

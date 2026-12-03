@@ -4050,7 +4050,8 @@ def test_a_replay_answer_without_its_keys_is_reported_not_blocking(repos, tmp_pa
                                       f"{lacks} ({{}})).")
 
 
-@pytest.mark.parametrize("answers", ["the head's ids", "the live errors", "a tool printing non-UTF-8"])
+@pytest.mark.parametrize("answers", ["the head's ids", "the live errors", "a tool printing non-UTF-8",
+                                     "the live unregistered", "lone surrogates"])
 def test_a_replay_answer_of_the_wrong_types_is_reported_not_blocking(repos, tmp_path, answers):
     # Both trees carry the tool, so the host's own replay runs it on its interpreter.
     write(repos.live, {"ops/replay_live.py": "# the tool\n"})
@@ -4075,12 +4076,27 @@ def test_a_replay_answer_of_the_wrong_types_is_reported_not_blocking(repos, tmp_
         answer = {"replayed": [7], "failed": {}, "unregistered": {}}
         host = FakeHost(repos.live, replays=[answer, nothing])
         reason = f"the replay's answer holds an id, error or type that is not a string ({answer})"
-    else:
+    elif answers == "the live errors":
         answer = {"replayed": ["workflow-a"], "failed": {"workflow-b": None}}
         host = FakeHost(repos.live, replays=[nothing, answer])
         reason = f"the replay's answer holds an id, error or type that is not a string ({answer})"
+    elif answers == "the live unregistered":
+        answer = {"replayed": ["workflow-a"], "failed": {}, "unregistered": []}
+        host = FakeHost(repos.live, replays=[nothing, answer])
+        reason = f"the replay's answer lacks one of replayed, failed, unregistered ({answer})"
+    else:
+        # JSON carries a lone surrogate, which does not encode as UTF-8: in the head's error and in a live id.
+        error = {"error": "listing the running workflows failed: \ud800"}
+        host = FakeHost(repos.live, replays=[error, {"replayed": ["\ud800"], "failed": {}}])
+        reason = f"the replay's error is not a string ({error})"
     lines = []
-    result = deploy.self_deploy(main_spec(head), host, log=lines.append)
+
+    def log(message):
+        # As the unit's log, which writes UTF-8 to its file: a lone surrogate cannot be written.
+        message.encode()
+        lines.append(message)
+
+    result = deploy.self_deploy(main_spec(head), host, log=log)
     # Like an answer without its keys: noted, not blocking, and the deploy goes on.
     assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
     assert result["summary"].endswith(f"The live-history replay could not run ({reason}).")
