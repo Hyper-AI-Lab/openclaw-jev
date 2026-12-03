@@ -1384,6 +1384,31 @@ def test_the_switch_holds_the_canary_lock(repos, monkeypatch):
         ("stop", True), ("stop", True), ("start", True), ("checks", False)]
 
 
+def test_the_canary_lock_is_free_at_the_rollbacks_checks(repos):
+    head = repos.change({"app/a.py": "A = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+
+    class StartFailingHost(CanaryLockWatchingHost):
+        """The forward window's start fails, once, after the tree moved."""
+
+        failed = False
+
+        def systemctl(self, *args):
+            super().systemctl(*args)
+            if args[0] == "start" and not self.failed:
+                self.failed = True
+                raise RuntimeError("Job for rmp-api.service failed")
+
+    host = StartFailingHost(repos.live)
+    result = deploy.self_deploy(reviewed(repos, head=head), host, log=lambda m: None)
+    assert result["status"] == "rolled_back" and git(repos.live, "rev-parse", "main") == result["revert"]
+    # Held through the forward window, its failed start and the start again; let go once that window is left, so the
+    # revert window and the rollback's checks, whose canary takes the lock, find it free.
+    assert [c[1:] for c in host.calls if c[0] == "canary lock at"] == [
+        ("count", True), ("stop", True), ("count", True), ("stop", True), ("start", True), ("start", True),
+        ("stop", False), ("stop", False), ("start", False), ("checks", False)]
+
+
 class FailingHost(FakeHost):
     """Raises at the systemctl call ``fail_at`` (its arguments), once, after recording it."""
 
