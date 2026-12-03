@@ -1843,11 +1843,11 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
     summary and the next still runs, so the revert always reaches GitHub. What the publish did is recorded, so a
     resumed rollback publishes no second time; only a publish that failed with an error is tried again. A revert
     window that raised before the host was back (``_reverted``: the tree at the revert commit, the venv link at the
-    recorded previous venv, the web backends' venv copy renamed back, OpenClaw's dist and policy undone) is not the
-    end: once the revert is published, its error is raised, so the run keeps ``reverting``, the escape is counted, and
-    the next idle pass resumes the window (three such escapes leave the run stuck, ``end_dead_runs``). The re-check
-    leaves ``claude_direct`` out while the revert waits on GitHub: its clause that GitHub's main contains the live main
-    fails until the revert merges there."""
+    recorded previous venv, the web backends' venv copy renamed back, and OpenClaw's dist and policy undone when the
+    forward window changed it) is not the end: once the revert is published, its error is raised, so the run keeps
+    ``reverting``, the escape is counted, and the next idle pass resumes the window (three such escapes leave the run
+    stuck, ``end_dead_runs``). The re-check leaves ``claude_direct`` out while the revert waits on GitHub: its clause
+    that GitHub's main contains the live main fails until the revert merges there."""
     live, head, failure, restarted = host.live, run["head"], run["failure"], run["affected"]
     if not run.get("revert"):
         revert = _git(live, "-c", "user.name=RMP deploy", "-c", "user.email=rmp@aura.local", "commit-tree",
