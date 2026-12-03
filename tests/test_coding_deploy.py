@@ -4486,10 +4486,12 @@ PIN_300 = {"claude_version": "2.1.300", "claude_sha256": "b" * 64}
     ('def pin():\n    global DEFAULT_CODING\n    DEFAULT_CODING = {}\n', None),
     ('from app.pins import DEFAULT_CODING\n', None),
     ('BASE = {"claude_version": "2.1.300"}\nDEFAULT_CODING = {"enabled": True, **BASE}\n', None),
+    # The literal's own pin, which the spread after it may override.
+    ('BASE = {"claude_version": "2.1.288"}\nDEFAULT_CODING = {"claude_version": "2.1.300", **BASE}\n', None),
     ('def merged(coding):\n    return {**DEFAULT_CODING, **coding, "x": DEFAULT_CODING.get("x")}\n',
      {"claude_version": "2.1.288", "claude_sha256": "a" * 64})],
     ids=["a second assignment", "an item assigned", "update", "an augmented assignment", "an item deleted",
-         "an assignment in a block", "a global", "an import", "a spread", "reads only"])
+         "an assignment in a block", "a global", "an import", "a spread", "a spread after the pin", "reads only"])
 def test_the_claude_pin_is_read_as_python_leaves_it(repos, tail, pin):
     # The last module-level assignment is the one Python keeps; anything else that may change it is unreadable.
     write(repos.live, {"app/config.py": CONFIG.format("2.1.288", "a" * 64) + tail})
