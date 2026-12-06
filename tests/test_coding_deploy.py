@@ -76,6 +76,7 @@ def repos(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "MIRRORS", tuple(mirrors))
     monkeypatch.setattr(deploy, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(deploy, "CODE_RELOAD_LOCK", tmp_path / "code-reload.lock")
+    monkeypatch.setattr(deploy, "CANARY_LOCK", tmp_path / "canary.lock")
     monkeypatch.setattr(venvs, "VENVS_ROOT", tmp_path / "venvs")
     # OpenClaw's dist, which a change of its patches copies, patches and restores (absent until a test makes it).
     monkeypatch.setattr(deploy, "OPENCLAW_DIST", tmp_path / "openclaw" / "dist")
@@ -1314,6 +1315,100 @@ def test_the_units_stop_before_main_moves_and_start_after_the_switch(repos):
         ("systemctl", "start", "openclaw-gateway", "rmp-api", "rmp-worker", head)]
 
 
+class CanaryLockWatchingHost(FakeHost):
+    """Records each lock it holds, in order, and with each count, systemctl call and check whether the host canary
+    lock was held then, for another process that tries to take it: ("canary lock at", what, held)."""
+
+    def hold(self, lock, wait_sec):
+        self.calls.append(("hold", lock, wait_sec))
+        return super().hold(lock, wait_sec)
+
+    def watch(self, what):
+        fd = os.open(deploy.CANARY_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = False
+        except BlockingIOError:
+            held = True
+        finally:
+            os.close(fd)
+        self.calls.append(("canary lock at", what, held))
+
+    def active_user_tasks(self):
+        self.watch("count")
+        return super().active_user_tasks()
+
+    def systemctl(self, *args):
+        self.watch(args[0])
+        super().systemctl(*args)
+
+    def checks(self, restarted, baseline, *, ignore=()):
+        self.watch("checks")
+        return super().checks(restarted, baseline, ignore=ignore)
+
+
+def test_the_switch_holds_the_canary_lock(repos, monkeypatch):
+    head = repos.change({"app/a.py": "A = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+    # Another canary holds the lock: the run waits, before the final count, with nothing stopped.
+    monkeypatch.setattr(deploy, "CANARY_LOCK_WAIT_SEC", 0)
+    host, lines = CanaryLockWatchingHost(repos.live), []
+    with open(deploy.CANARY_LOCK, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append) is None
+    assert f"waiting: {deploy.CANARY_LOCK} stayed held for 0 s by another canary" in lines
+    assert not [c for c in host.calls if c[0] in ("count", "systemctl")]
+    assert state()["phase"] == "landed" and git(repos.live, "rev-parse", "main") == repos.old
+
+    # Free: taken under the code-reload lock right before the final count and held until the units started, so the
+    # checks' own canary can take it.
+    monkeypatch.setattr(deploy, "CANARY_LOCK_WAIT_SEC", 420)
+    host, lines = CanaryLockWatchingHost(repos.live), []
+    assert deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append)["status"] == "deployed"
+    holds = [(deploy.CODE_RELOAD_LOCK, deploy.LOCK_WAIT_SEC), (deploy.CANARY_LOCK, 420)]
+    assert [c[1:] for c in host.calls if c[0] == "hold"] == holds
+    assert [c[1:] for c in host.calls if c[0] == "canary lock at"] == [
+        ("count", True), ("stop", True), ("count", True), ("stop", True), ("start", True), ("checks", False)]
+    assert lines.index(f"holding {deploy.CODE_RELOAD_LOCK}") < lines.index(f"holding {deploy.CANARY_LOCK}")
+
+    # A resumed window holds it too.
+    head = merged_on_github(repos, {"app/a.py": "A = 3\n"})
+    deploy.queue(main_spec(head))
+    with pytest.raises(deploy.Interrupted):
+        deploy.self_deploy(main_spec(head), FakeHost(repos.live, kill_at=("start", 1)), log=lambda m: None)
+    assert state(deploy.MAIN)["phase"] == "merged"
+    host = CanaryLockWatchingHost(repos.live)
+    assert deploy.self_deploy(main_spec(head), host, log=lambda m: None)["status"] == "deployed"
+    assert [c[1:] for c in host.calls if c[0] == "hold"] == holds
+    assert [c[1:] for c in host.calls if c[0] == "canary lock at"] == [
+        ("stop", True), ("stop", True), ("start", True), ("checks", False)]
+
+
+def test_the_canary_lock_is_free_at_the_rollbacks_checks(repos):
+    head = repos.change({"app/a.py": "A = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+
+    class StartFailingHost(CanaryLockWatchingHost):
+        """The forward window's start fails, once, after the tree moved."""
+
+        failed = False
+
+        def systemctl(self, *args):
+            super().systemctl(*args)
+            if args[0] == "start" and not self.failed:
+                self.failed = True
+                raise RuntimeError("Job for rmp-api.service failed")
+
+    host = StartFailingHost(repos.live)
+    result = deploy.self_deploy(reviewed(repos, head=head), host, log=lambda m: None)
+    assert result["status"] == "rolled_back" and git(repos.live, "rev-parse", "main") == result["revert"]
+    # Held through the forward window, its failed start and the start again; let go once that window is left, so the
+    # revert window and the rollback's checks, whose canary takes the lock, find it free.
+    assert [c[1:] for c in host.calls if c[0] == "canary lock at"] == [
+        ("count", True), ("stop", True), ("count", True), ("stop", True), ("start", True), ("start", True),
+        ("stop", False), ("stop", False), ("start", False), ("checks", False)]
+
+
 class FailingHost(FakeHost):
     """Raises at the systemctl call ``fail_at`` (its arguments), once, after recording it."""
 
@@ -2368,13 +2463,13 @@ def test_a_removed_run_state_is_never_recreated(repos):
 def readiness(monkeypatch):
     """The real checks after a deploy (``deploy_checks.run``), with RMP's health and the gateway answering, readiness
     reporting ``after`` (set by the test) once the change is live, and the canary passing unless ``canaries`` holds
-    its lines, in turn."""
+    its failure lines, in turn."""
     from app.coding import deploy_checks
 
     seen = SimpleNamespace(after={}, canaries=[])
     monkeypatch.setattr(deploy_checks, "_wait_ok", lambda url, seconds: True)
     monkeypatch.setattr(deploy_checks, "readiness_report", lambda: dict(seen.after))
-    monkeypatch.setattr(deploy_checks, "canary", lambda live: seen.canaries.pop(0) if seen.canaries else "ok")
+    monkeypatch.setattr(deploy_checks, "canary", lambda live: (seen.canaries.pop(0) if seen.canaries else "ok", None))
     return seen
 
 
@@ -2464,6 +2559,77 @@ def test_a_canary_that_times_out_in_both_checks_still_publishes_the_revert(repos
     timeout = "Command '['bash', 'ops/canary.sh']' timed out after 600 seconds"
     assert f"the checks still fail: the checks failed ({timeout})" in result["summary"]
     assert git(repos.live, "rev-parse", "main") == result["revert"] == git(repos.origin, "rev-parse", "main")
+
+
+def test_a_lost_canary_slot_neither_rolls_back_nor_opens_a_revert(repos, monkeypatch):
+    from app.coding import deploy_checks
+
+    class RealChecksHost(FakeHost):
+        """Runs the deploy's own checks on the live tree: their waits, readiness and pauses are the test's fakes, and
+        the tree's canary.sh runs for real."""
+
+        def checks(self, restarted, baseline, *, ignore=()):
+            self.calls.append(("checks", tuple(restarted)))
+            return deploy.Host.checks(self, restarted, baseline, ignore=ignore)
+
+    callers = repos.tmp / "callers.log"
+    monkeypatch.setenv("CANARY_CALLERS", str(callers))
+    # The head's canary loses the canary slot on four tries, its task compensated, and on the fifth another canary
+    # holds the canary lock.
+    head = merged_on_github(repos, {"app/a.py": "A = 2\n", "ops/canary.sh": (
+        'printf "%s\\n" "$RMP_CANARY_CALLER" >> "$CANARY_CALLERS"\n'
+        'if [ "$(wc -l < "$CANARY_CALLERS")" -lt 5 ]; then echo "CANARY INCONCLUSIVE: task compensated"\n'
+        'else echo "CANARY INCONCLUSIVE: another canary held the canary lock"; fi\nexit 3\n')})
+    monkeypatch.setattr(deploy_checks, "_wait_ok", lambda url, seconds: True)
+    monkeypatch.setattr(deploy_checks, "readiness_report", lambda: {"telemetry": "fail"})
+    pauses = []
+    # The checks' pauses between canary tries are recorded instead of slept; only deploy_checks sees the change.
+    monkeypatch.setattr(deploy_checks, "time", SimpleNamespace(sleep=pauses.append))
+    host = RealChecksHost(repos.live)
+    result = deploy.self_deploy(main_spec(head), host, log=lambda m: None)
+    # Deployed, its canary recorded skipped with the reason; no revert, no pull request.
+    assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
+    assert result["canary"] == "skipped"
+    assert result["canary_reason"] == "inconclusive: CANARY INCONCLUSIVE: another canary held the canary lock"
+    assert ("health and readiness passed and the canary was inconclusive (CANARY INCONCLUSIVE: another canary held the "
+            "canary lock)." in result["summary"])
+    assert not [c for c in host.calls if c[0] == "land"] and git(repos.origin, "rev-parse", "main") == head
+    # Each of its tries ran as the deploy's caller.
+    assert callers.read_text().splitlines() == ["deploy"] * deploy_checks.CANARY_TRIES
+    assert pauses == [deploy_checks.CANARY_WAIT_SEC] * deploy_checks.CANARY_TRIES
+
+
+def test_a_canary_compensated_on_every_try_rolls_back(repos, monkeypatch):
+    from app.coding import deploy_checks
+
+    class RealChecksHost(FakeHost):
+        """Runs the deploy's own checks on the live tree: their waits, readiness and pauses are the test's fakes, and
+        the tree's canary.sh runs for real."""
+
+        def checks(self, restarted, baseline, *, ignore=()):
+            self.calls.append(("checks", tuple(restarted)))
+            return deploy.Host.checks(self, restarted, baseline, ignore=ignore)
+
+    # The live tree's canary passes. The head's task is compensated on every try, as when each task of the head raises.
+    write(repos.live, {"ops/canary.sh": 'echo "CANARY OK"\n'})
+    repos.old = commit(repos.live, "a canary that passes")
+    git(repos.live, "push", "-q", "origin", "main")
+    head = merged_on_github(repos, {"app/a.py": "A = 2\n",
+                                    "ops/canary.sh": 'echo "CANARY INCONCLUSIVE: task compensated"\nexit 3\n'})
+    monkeypatch.setattr(deploy_checks, "_wait_ok", lambda url, seconds: True)
+    monkeypatch.setattr(deploy_checks, "readiness_report", lambda: {"telemetry": "fail"})
+    pauses = []
+    # The checks' pauses between canary tries are recorded instead of slept; only deploy_checks sees the change.
+    monkeypatch.setattr(deploy_checks, "time", SimpleNamespace(sleep=pauses.append))
+    host = RealChecksHost(repos.live)
+    result = deploy.self_deploy(main_spec(head), host, log=lambda m: None)
+    # A failure, not a lost slot: rolled back, the revert landed on GitHub, and the reverted tree's canary passes.
+    assert result["status"] == "rolled_back"
+    assert result["error"] == "CANARY FAIL: the canary's task was compensated on all 5 tries"
+    assert git(repos.live, "rev-parse", "main") == result["revert"] == git(repos.origin, "rev-parse", "main")
+    assert [c for c in host.calls if c[0] == "land"] == [("land", f"aura/revert-{head[:12]}", "merge")]
+    assert "Aura is healthy again" in result["summary"]
+    assert pauses == [deploy_checks.CANARY_WAIT_SEC] * deploy_checks.CANARY_TRIES
 
 
 class FailingBack(FakeHost):
@@ -3594,8 +3760,8 @@ def test_a_result_after_applying_keeps_the_web_venv_copy(repos, web_venv, monkey
     assert result["status"] == "failed" and "which this deploy did not make" in result["summary"]
     # The copy is the only way back to the venv from before the change: it is kept, and the summary names it.
     assert files_in(copy) == before and not deploy.state_file("t1").exists()
-    assert (f"The web backends' venv from before this deploy is kept at {copy}, to be renamed back to {web_venv} by "
-            "hand if it is needed.") in result["summary"]
+    assert (f"The web backends' venv from before this deploy is kept at {copy} until the next deploy of task t1 is "
+            f"queued, to be renamed back to {web_venv} by hand before then if it is needed.") in result["summary"]
 
 
 @pytest.mark.parametrize("then", ["deployed", "rolled_back"])
@@ -3884,6 +4050,59 @@ def test_a_replay_answer_without_its_keys_is_reported_not_blocking(repos, tmp_pa
                                       f"{lacks} ({{}})).")
 
 
+@pytest.mark.parametrize("answers", ["the head's ids", "the live errors", "a tool printing non-UTF-8",
+                                     "the live unregistered", "lone surrogates"])
+def test_a_replay_answer_of_the_wrong_types_is_reported_not_blocking(repos, tmp_path, answers):
+    # Both trees carry the tool, so the host's own replay runs it on its interpreter.
+    write(repos.live, {"ops/replay_live.py": "# the tool\n"})
+    repos.old = commit(repos.live, "the tool")
+    git(repos.live, "push", "-q", "origin", "main")
+    head = merged_on_github(repos, {"app/a.py": "A = 2\n"})
+    venv = tmp_path / "printing-venv"
+    write(venv, {"bin/python": "#!/bin/sh\nprintf '\\377\\n'\n"})
+    (venv / "bin" / "python").chmod(0o755)
+
+    class PrintingHost(FakeHost):
+        """Runs each tree's tool for real, on an interpreter that prints a byte that is not UTF-8."""
+
+        def replay(self, tree, *, venv=None):
+            return deploy.Host.replay(self, tree, venv=tmp_path / "printing-venv")
+
+    nothing = {"replayed": [], "failed": {}, "unregistered": {}}
+    if answers == "a tool printing non-UTF-8":
+        host = PrintingHost(repos.live)
+        reason = "its output is not UTF-8 ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte)"
+    elif answers == "the head's ids":
+        answer = {"replayed": [7], "failed": {}, "unregistered": {}}
+        host = FakeHost(repos.live, replays=[answer, nothing])
+        reason = f"the replay's answer holds an id, error or type that is not a string ({answer})"
+    elif answers == "the live errors":
+        answer = {"replayed": ["workflow-a"], "failed": {"workflow-b": None}}
+        host = FakeHost(repos.live, replays=[nothing, answer])
+        reason = f"the replay's answer holds an id, error or type that is not a string ({answer})"
+    elif answers == "the live unregistered":
+        answer = {"replayed": ["workflow-a"], "failed": {}, "unregistered": []}
+        host = FakeHost(repos.live, replays=[nothing, answer])
+        reason = f"the replay's answer lacks one of replayed, failed, unregistered ({answer})"
+    else:
+        # JSON carries a lone surrogate, which does not encode as UTF-8: in the head's error and in a live id.
+        error = {"error": "listing the running workflows failed: \ud800"}
+        host = FakeHost(repos.live, replays=[error, {"replayed": ["\ud800"], "failed": {}}])
+        reason = f"the replay's error is not a string ({error})"
+    lines = []
+
+    def log(message):
+        # As the unit's log, which writes UTF-8 to its file: a lone surrogate cannot be written.
+        message.encode()
+        lines.append(message)
+
+    result = deploy.self_deploy(main_spec(head), host, log=log)
+    # Like an answer without its keys: noted, not blocking, and the deploy goes on.
+    assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
+    assert result["summary"].endswith(f"The live-history replay could not run ({reason}).")
+    assert f"the live-history replay could not run: {reason}" in lines
+
+
 def test_the_hosts_replay_runs_the_tool_on_the_trees_python_and_reads_its_line(tmp_path, monkeypatch):
     tree, venv = tmp_path / "tree", tmp_path / "venv"
     write(tree, {"ops/replay_live.py": "# the tool\n"})
@@ -4135,27 +4354,123 @@ def test_a_revert_whose_openclaw_undo_fails_keeps_reverting_with_the_dist_copy(r
     assert files_in(dist) == before and not copy.exists() and not deploy.state_file("t1").exists()
 
 
-def test_a_result_after_applying_keeps_the_dist_copy(repos, dist, monkeypatch):
+@pytest.mark.parametrize("fails", ["the checks", "the patch"])
+def test_a_patch_only_revert_whose_restore_fails_keeps_reverting_with_the_dist_copy(repos, dist, monkeypatch, fails):
     unit, seen = deploy_unit(monkeypatch)
-    before, copy = files_in(dist), deploy.RUNS_DIR / "t1" / "openclaw-dist.before"
+    before, copy, path = files_in(dist), deploy.RUNS_DIR / "t1" / "openclaw-dist.before", deploy.spec_file("t1")
+    # Only the patches change: no policy step marks OpenClaw's side, so the patch step's own mark is what counts.
     head = repos.change({"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
     deploy.queue(reviewed(repos, head=head))
+    real_restore, armed = deploy.restore_tree, [True]
+
+    def restore(copied, target):
+        if armed:
+            armed.clear()
+            raise OSError(28, "No space left on device")
+        return real_restore(copied, target)
+
+    monkeypatch.setattr(deploy, "restore_tree", restore)
+    # The patch edits the dist, then the checks fail, or the patch step itself fails after its edits.
+    if fails == "the checks":
+        host = MainWatchingHost(repos.live, patch=patching,
+                                checks=[{"failure": "CANARY FAIL: task failed", "canary": None}])
+    else:
+        host = MainWatchingHost(repos.live, patch=patching, patch_failure=RuntimeError(
+            "patching OpenClaw failed: ERROR: required patch missing after apply: hook-persistence"))
+    monkeypatch.setattr(deploy, "Host", lambda: host)
+    assert unit.main(str(path)) == 1
+    run = state()
+    # The tree is back and the revert published, but the dist is still patched: the run keeps reverting, an escape is
+    # counted, nothing is recorded, and the copy of the dist stays.
+    assert run["phase"] == "reverting" and run["openclaw_back"] is False and run["escapes"] == 1
+    assert run["published"]["status"] == "merged" and git(repos.live, "rev-parse", "main") == run["revert"]
+    assert files_in(copy) == before != files_in(dist) and not path.with_name("result.json").exists()
+
+    # The next pass resumes the revert window: the dist is restored, with no new publish.
+    host = MainWatchingHost(repos.live)
+    monkeypatch.setattr(deploy, "Host", lambda: host)
+    assert unit.main(str(path)) == 1
+    result = json.loads(path.with_name("result.json").read_text())
+    assert result["status"] == "rolled_back" and result["revert_pr"] == run["published"]
+    assert not [c for c in host.calls if c[0] == "land"]
+    assert files_in(dist) == before and not copy.exists() and not deploy.state_file("t1").exists()
+
+
+def test_a_policy_that_never_applied_forward_does_not_keep_the_revert_waiting(repos):
+    head = repos.change({"app/llm/model_policy.py": "P = 2\n", "app/a.py": "A = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+
+    class InvalidConfigHost(MainWatchingHost):
+        """openclaw.json is not JSON: the policy step fails each time, on the new tree and on the reverted one."""
+
+        def apply_openclaw_policy(self):
+            super().apply_openclaw_policy()
+            raise RuntimeError("applying OpenClaw's model policy failed: openclaw.json is not JSON")
+
+    host, lines = InvalidConfigHost(repos.live), []
+    result = deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append)
+    # The forward policy changed nothing, so the revert has nothing of OpenClaw's to undo: its failing re-apply is
+    # named, and the run ends rolled back instead of reverting until it is stuck.
+    assert result["status"] == "rolled_back" and git(repos.live, "rev-parse", "main") == result["revert"]
+    assert [c for c in host.calls if c[0] == "apply_policy"] == [("apply_policy", head),
+                                                                 ("apply_policy", result["revert"])]
+    assert "openclaw.json is not JSON" in result["error"]
+    assert "failed (applying OpenClaw's model policy failed: openclaw.json is not JSON)" in result["summary"]
+    assert "openclaw_back" not in state() and ("land", f"aura/revert-{head[:12]}", "merge") in host.calls
+
+
+def test_the_revert_log_names_openclaws_side_and_the_replay_names_its_unregistered_types(repos):
+    head = repos.change({"app/llm/model_policy.py": "P = 2\n"})
+    deploy.queue(reviewed(repos, head=head))
+
+    class ReapplyFailingHost(FakeHost):
+        """The policy applies forward; applied again on the reverted tree, it fails."""
+
+        def apply_openclaw_policy(self):
+            changed = super().apply_openclaw_policy()
+            if self.calls[-1] != ("apply_policy", head):
+                raise RuntimeError("applying OpenClaw's model policy failed: openclaw.json is busy")
+            return changed
+
+    lines = []
+    host = ReapplyFailingHost(repos.live, checks=[{"failure": "CANARY FAIL: task failed", "canary": None}])
+    with pytest.raises(RuntimeError, match="openclaw.json is busy"):
+        deploy.self_deploy(reviewed(repos, head=head), host, log=lines.append)
+    # Only OpenClaw's side is not back: the log line that keeps the run reverting names it.
+    assert state()["phase"] == "reverting" and git(repos.live, "rev-parse", "main") == state()["revert"]
+    assert ("the revert is not in place yet (the live main, the venv link, the web backends' venv or OpenClaw's dist "
+            "and policy); the run keeps reverting, and the next idle pass resumes it") in lines
+    # The host's replay says what the head's tree answers: its unregistered types too.
+    assert '"unregistered": {id: type}' in deploy.Host.replay.__doc__
+
+
+@pytest.mark.parametrize("source", ["reviewed", "github"])
+def test_a_result_after_applying_keeps_the_dist_copy(repos, dist, monkeypatch, source):
+    unit, seen = deploy_unit(monkeypatch)
+    if source == "github":
+        head = merged_on_github(repos, {"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
+        task, the_spec, owner = deploy.MAIN, main_spec(head), "GitHub's main"
+    else:
+        head = repos.change({"patch_openclaw.sh": "#!/bin/bash\necho patched\n"})
+        task, the_spec, owner = "t1", reviewed(repos, head=head), "task t1"
+    before, copy = files_in(dist), deploy.RUNS_DIR / task / "openclaw-dist.before"
+    deploy.queue(the_spec)
     # Killed at the start, after the patch: the dist is patched, and the copy is the only way back.
     with pytest.raises(deploy.Interrupted):
-        deploy.self_deploy(reviewed(repos, head=head), FakeHost(repos.live, patch=patching, kill_at=("start", 1)),
-                           log=lambda m: None)
-    assert state()["phase"] == "merged" and files_in(copy) == before != files_in(dist)
+        deploy.self_deploy(the_spec, FakeHost(repos.live, patch=patching, kill_at=("start", 1)), log=lambda m: None)
+    assert state(task)["phase"] == "merged" and files_in(copy) == before != files_in(dist)
     # The live main moves under the killed run: its resume ends failed, from merged.
     write(repos.live, {"docs/d.md": "someone else's commit\n"})
     commit(repos.live, "a commit no deploy made")
     monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live))
-    assert unit.main(str(deploy.spec_file("t1"))) == 1
-    result = json.loads(deploy.spec_file("t1").with_name("result.json").read_text())
+    assert unit.main(str(deploy.spec_file(task))) == 1
+    result = json.loads(deploy.spec_file(task).with_name("result.json").read_text())
     assert result["status"] == "failed" and "which this deploy did not make" in result["summary"]
-    # Kept, and named in the summary.
-    assert files_in(copy) == before and not deploy.state_file("t1").exists()
-    assert (f"OpenClaw's dist from before this deploy is kept at {copy}, to be put back over {dist} by hand "
-            "(deploy.restore_tree) if it is needed.") in result["summary"]
+    # Kept, and named in the summary with how long it is kept: the task's next run takes its place over, and for
+    # GitHub's main that run comes with its next commit.
+    assert files_in(copy) == before and not deploy.state_file(task).exists()
+    assert (f"OpenClaw's dist from before this deploy is kept at {copy} until the next deploy of {owner} is queued, "
+            f"to be put back over {dist} by hand (deploy.restore_tree) before then if it is needed.") in result["summary"]
 
 
 @pytest.mark.parametrize("config", [
@@ -4172,6 +4487,59 @@ def test_an_unreadable_claude_pin_at_head_is_logged_and_no_gap(repos, config):
     assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
     assert "the Claude Code pin at head could not be read; readiness checks it after the deploy" in lines
     assert ("installed_claude",) not in host.calls
+
+
+PIN_300 = {"claude_version": "2.1.300", "claude_sha256": "b" * 64}
+
+
+@pytest.mark.parametrize("tail, pin", [
+    (CONFIG.format("2.1.300", "b" * 64), PIN_300),
+    ('DEFAULT_CODING["claude_version"] = "2.1.300"\n', None),
+    ('DEFAULT_CODING.update(claude_version="2.1.300")\n', None),
+    ('DEFAULT_CODING |= {"claude_version": "2.1.300"}\n', None),
+    ('del DEFAULT_CODING["claude_sha256"]\n', None),
+    ('if True:\n    DEFAULT_CODING = {"claude_version": "2.1.300"}\n', None),
+    ('def pin():\n    global DEFAULT_CODING\n    DEFAULT_CODING = {}\n', None),
+    ('from app.pins import DEFAULT_CODING\n', None),
+    ('BASE = {"claude_version": "2.1.300"}\nDEFAULT_CODING = {"enabled": True, **BASE}\n', None),
+    # The literal's own pin, which the spread after it may override.
+    ('BASE = {"claude_version": "2.1.288"}\nDEFAULT_CODING = {"claude_version": "2.1.300", **BASE}\n', None),
+    ('def merged(coding):\n    return {**DEFAULT_CODING, **coding, "x": DEFAULT_CODING.get("x")}\n',
+     {"claude_version": "2.1.288", "claude_sha256": "a" * 64})],
+    ids=["a second assignment", "an item assigned", "update", "an augmented assignment", "an item deleted",
+         "an assignment in a block", "a global", "an import", "a spread", "a spread after the pin", "reads only"])
+def test_the_claude_pin_is_read_as_python_leaves_it(repos, tail, pin):
+    # The last module-level assignment is the one Python keeps; anything else that may change it is unreadable.
+    write(repos.live, {"app/config.py": CONFIG.format("2.1.288", "a" * 64) + tail})
+    assert deploy._default_pin(repos.live, commit(repos.live, "a config")) == pin
+
+
+def test_the_claude_pin_of_this_repos_config_is_read(repos):
+    from app import config
+
+    write(repos.live, {"app/config.py": (ROOT / "app" / "config.py").read_text()})
+    assert deploy._default_pin(repos.live, commit(repos.live, "this repo's config")) == {
+        key: config.DEFAULT_CODING[key] for key in deploy.CLAUDE_PIN_KEYS if key in config.DEFAULT_CODING}
+
+
+@pytest.mark.parametrize("tail", ['DEFAULT_CODING = {"claude_version": "2.1.300", "claude_sha256": "' + "b" * 64 + '"}\n',
+                                  'DEFAULT_CODING["claude_version"] = "2.1.300"\n'],
+                         ids=["a second assignment", "an item assigned"])
+def test_a_pin_moved_after_the_first_assignment_is_not_missed(repos, tail):
+    write(repos.live, {"app/config.py": CONFIG.format("2.1.288", "a" * 64)})
+    repos.old = commit(repos.live, "the pin as installed")
+    head = merged_on_github(repos, {"app/config.py": CONFIG.format("2.1.288", "a" * 64) + tail})
+    lines = []
+    result = deploy.self_deploy(main_spec(head), FakeHost(repos.live, claude=("2.1.288", "a" * 64)),
+                                log=lines.append)
+    if tail.startswith("DEFAULT_CODING ="):
+        # Python keeps the second assignment: its pin is not installed, so the run is blocked.
+        assert result["status"] == "blocked" and result["needs_install"] == [
+            f"Claude Code 2.1.300 (sha256 {'b' * 64}) as {units.CLAUDE_BIN}"]
+    else:
+        # A pin changed in place cannot be read: logged, and readiness checks it after the deploy.
+        assert result["status"] == "deployed"
+        assert "the Claude Code pin at head could not be read; readiness checks it after the deploy" in lines
 
 
 def test_a_version_only_claude_pin_compares_the_version_only(repos):

@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # Hourly RMP canary — lightweight task proving OpenClaw dispatch path is alive.
+# RMP_CANARY_CALLER names who runs it: the hourly timer (the default), the sentinel's recovery or the deploy's checks.
+# Each caller keys its own task, so the deploy never shares a task created before its restart. For the deploy, a task
+# that was compensated, cancelled or stopped lost the canary slot: that is inconclusive (exit 3), not a failure.
 set -euo pipefail
 
 RMP_ROOT="${RMP_ROOT:-/root/.openclaw/rmp}"
 SETTINGS="${RMP_ROOT}/settings.json"
+CALLER="${RMP_CANARY_CALLER:-timer}"
+case "${CALLER}" in
+  timer|recovery|deploy) ;;
+  *) echo "CANARY ERROR: unknown caller ${CALLER}"; exit 2 ;;
+esac
 API_KEY="${RMP_API_KEY:-$(python3 -c "import json; print(json.load(open('${SETTINGS}'))['api_key'])")}"
 HOUR="$(date -u +%Y%m%dT%H%M)"
-KEY="canary:${HOUR}"
+KEY="canary:${CALLER}:${HOUR}"
 RESULT_FILE="${RMP_ROOT}/data/last_health_canary.json"
 
-# Soft skip: do not compete with live user work (prevents LLM starvation → false timeout).
+# Soft skip: do not compete with live user work (prevents LLM starvation → false timeout). Both counts must read 0: a
+# count that fails is unknown, and an unknown count skips too, so the canary never runs under unknown load.
 ACTIVE_USERS=$(
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.production.canary_sentinel import count_active_user_tasks_sync
-print(count_active_user_tasks_sync())
-" 2>/dev/null || echo 0
+print(count_active_user_tasks_sync(strict=True))
+" 2>/dev/null || echo unknown
 )
 if [[ "${ACTIVE_USERS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "CANARY SKIP: ${ACTIVE_USERS} active user task(s) — deferring hourly canary"
@@ -24,17 +33,33 @@ maybe_mark_health_canary_deferred(reason='active_user_tasks', active_users=int('
 " || true
   exit 0
 fi
+if [[ "${ACTIVE_USERS}" != "0" ]]; then
+  echo "CANARY SKIP: active user tasks unknown — deferring hourly canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_health_canary_deferred
+maybe_mark_health_canary_deferred(reason='active_users_unknown', active_users=0)
+" || true
+  exit 0
+fi
 USER_SLOTS=$(
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.llm.quota_broker import _count_kind_slots, _read_state
 print(_count_kind_slots(_read_state())[0])
-" 2>/dev/null || echo 0
+" 2>/dev/null || echo unknown
 )
 if [[ "${USER_SLOTS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "CANARY SKIP: ${USER_SLOTS} user LLM slot(s) in use — deferring hourly canary"
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.production.canary_sentinel import maybe_mark_health_canary_deferred
 maybe_mark_health_canary_deferred(reason='user_llm_slots', active_users=int('${USER_SLOTS}'))
+" || true
+  exit 0
+fi
+if [[ "${USER_SLOTS}" != "0" ]]; then
+  echo "CANARY SKIP: user LLM slots unknown — deferring hourly canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_health_canary_deferred
+maybe_mark_health_canary_deferred(reason='user_llm_slots_unknown', active_users=0)
 " || true
   exit 0
 fi
@@ -54,6 +79,8 @@ write_health_canary_result(status='${status}', task_id='${task_id}', error='''${
 }
 
 run_sentinel() {
+  # The canary lock goes first: the sentinel's recovery canary takes it too.
+  exec 8>&-
   if [[ "${RMP_CANARY_SKIP_SENTINEL:-0}" == "1" ]]; then
     return 0
   fi
@@ -62,6 +89,24 @@ run_sentinel() {
     ./venv/bin/python -m app.production.canary_sentinel --trigger health_canary
   ) || true
 }
+
+# One canary at a time on the host: the lock is held from here to the last poll, and released before the sentinel runs.
+# The timer and the recovery skip while another canary holds it; the deploy waits for it, then is inconclusive.
+LOCK="${RMP_CANARY_LOCK:-/run/rmp-canary.lock}"
+exec 8>"${LOCK}"
+if [[ "${CALLER}" == deploy ]]; then
+  if ! flock -w "${RMP_CANARY_LOCK_WAIT_SEC:-120}" 8; then
+    echo "CANARY INCONCLUSIVE: another canary held the canary lock"
+    exit 3
+  fi
+elif ! flock -n 8; then
+  echo "CANARY SKIP: another canary is running — deferring hourly canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_health_canary_deferred
+maybe_mark_health_canary_deferred(reason='another_canary', active_users=0)
+" || true
+  exit 0
+fi
 
 RESP=$(curl -sS -w "\n%{http_code}" -X POST "http://127.0.0.1:8000/tasks" \
   -H "Content-Type: application/json" \
@@ -113,8 +158,12 @@ except Exception:
     exit 0
   fi
   # Any other terminal status (failed, compensated, cancelled, stopped_by_user) ends the canary now: nothing is left
-  # to wait for or to cancel.
+  # to wait for or to cancel. The deploy's task that did not fail lost the canary slot: inconclusive, nothing recorded.
   if [[ "$TERMINAL" == "yes" ]]; then
+    if [[ "${CALLER}" == deploy && "$STATUS" =~ ^(compensated|cancelled|stopped_by_user)$ ]]; then
+      echo "CANARY INCONCLUSIVE: task ${STATUS}"
+      exit 3
+    fi
     write_result failed "${TASK_ID}" "task ${STATUS}"
     echo "CANARY FAIL: task ${STATUS}"
     run_sentinel

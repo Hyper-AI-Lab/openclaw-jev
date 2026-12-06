@@ -23,6 +23,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from temporalio import workflow  # noqa: E402
 from temporalio.client import WorkflowHistory  # noqa: E402
 from temporalio.worker import Replayer  # noqa: E402
 
@@ -62,9 +63,10 @@ async def replay(histories: Iterable[WorkflowHistory], workflows: Sequence[type]
 
 
 async def running(workflows: Sequence[type] = WORKFLOWS) -> Tuple[List[WorkflowHistory], Dict[str, str]]:
-    """The histories of the running workflows whose types ``workflows`` holds, and the other running workflows by id,
-    with their types."""
-    names = {workflow.__name__ for workflow in workflows}
+    """The histories of the running workflows whose types ``workflows`` register, and the other running workflows by
+    id, with their types. A class registers the type its ``@workflow.defn`` names, as the worker and the replayer
+    match it: its ``name=``, else the class's own name."""
+    names = {workflow._Definition.must_from_class(cls).name for cls in workflows}
     client = await connect_temporal()
     histories, unregistered = [], {}
     async for execution in client.list_workflows(RUNNING):

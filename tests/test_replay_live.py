@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+from temporalio import workflow
 from temporalio.client import WorkflowHistory
 
 import worker
@@ -140,6 +141,26 @@ async def test_replay_live_names_a_running_workflow_whose_type_the_tree_no_longe
     assert await replay_live.run(without) == (
         {"replayed": [], "failed": {}, "unregistered": {"workflow-2-recall": "DeepRecallWorkflow"}}, 0)
     assert seen.fetched == []
+
+
+@workflow.defn(name="GenericTaskWorkflow")
+class RenamedGenericTask:
+    """A class renamed in a head that keeps its Temporal type."""
+
+    @workflow.run
+    async def run(self, payload: dict) -> str:
+        return ""
+
+
+async def test_replay_live_matches_types_by_their_registered_name(monkeypatch):
+    replay_live = load()
+    seen = faked_temporal(replay_live, monkeypatch, [("workflow-1", "GenericTaskWorkflow"),
+                                                     ("workflow-2", "RenamedGenericTask")])
+    histories, unregistered = await replay_live.running([RenamedGenericTask])
+    # The running instance of the type the renamed class still registers is fetched; the class's own name is no type.
+    assert seen.fetched == [("workflow-1", "run-workflow-1")]
+    assert [history.workflow_id for history in histories] == ["workflow-1"]
+    assert unregistered == {"workflow-2": "RenamedGenericTask"}
 
 
 def test_replay_live_that_cannot_list_exits_2_with_the_error(monkeypatch, capsys):

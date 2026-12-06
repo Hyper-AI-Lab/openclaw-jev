@@ -12,11 +12,11 @@ The unit first checks that the run still applies (GitHub's main is not live yet,
 live main), then blocks a change whose readiness-hashed host files or Claude Code pin are not installed on the host,
 then does its slow work (a reviewed run's land and CI wait, the venv of the head's lock files when they changed, and
 a copy of OpenClaw's dist when its patches changed), then holds the code-reload lock, replays the running workflows
-on the head's code, refuses mirrors edited by hand and, right after the strict idle count, stops the affected units,
-the API first with a second count; it points the live venv link at the new venv, fast-forwards the live ``main`` to
-GitHub's, reconciles the mirrors in full, applies OpenClaw's model policy and dist patches when they changed and
-starts the units again, then checks health, readiness (like with like: only a check that passed before can fail it)
-and a canary.
+on the head's code, refuses mirrors edited by hand and, holding the host canary lock from right before the strict
+idle count until the units started, stops the affected units, the API first with a second count; it points the live
+venv link at the new venv, fast-forwards the live ``main`` to GitHub's, reconciles the mirrors in full, applies
+OpenClaw's model policy and dist patches when they changed and starts the units again, then checks health, readiness
+(like with like: only a check that passed before can fail it) and a canary.
 It never installs a unit file; the result names the changed ones. On failure it reverts the live ``main`` the same
 way at once, the tree first and the venv after, then OpenClaw's dist and policy, lands the revert on GitHub as a pull
 request of its own whatever that window did, then checks health again. Each phase is written to the run's state as
@@ -41,13 +41,13 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
-from app.coding import github, venvs, verify, workspace
+from app.coding import deploy_checks, github, venvs, verify, workspace
 from app.coding.units import CLAUDE_BIN, CODE_ROOT, CODER_USER, JOBS_DIR, MANAGED_SETTINGS, RUNS_DIR
 from app.config import OPENCLAW_HOME, _read_settings_file
 from app.production import coding_readiness
@@ -57,6 +57,12 @@ logger = logging.getLogger(__name__)
 LIVE_REPO = Path(OPENCLAW_HOME) / "rmp"
 BUNDLES_DIR = CODE_ROOT / "bundles"
 CODE_RELOAD_LOCK = Path("/run/rmp-code-reload.lock")
+# The host canary lock, which ops/canary.sh and ops/canary_slack_memory.sh hold while their task runs. The forward
+# switch holds it from right before the final idle count until the units started, so no canary task runs across the
+# switch; it waits for it as long as an hourly canary that started before the deploy took the code-reload lock polls
+# its task.
+CANARY_LOCK = Path("/run/rmp-canary.lock")
+CANARY_LOCK_WAIT_SEC = 420
 # How long a run waits before a launcher pass that finds Aura busy launches it to record ``postponed``.
 IDLE_WAIT_SEC = 2 * 3600
 # How long a deploy unit waits for the code-reload lock before it ends, leaving its run queued, and how often it tries.
@@ -129,7 +135,10 @@ HOST_INSTALLED = (
 )
 # Where the Claude Code pin is set: these keys of DEFAULT_CODING, unless settings.json's own ``coding`` sets them.
 CLAUDE_PIN_SOURCE = "app/config.py"
+CLAUDE_PIN_DICT = "DEFAULT_CODING"
 CLAUDE_PIN_KEYS = ("claude_version", "claude_sha256")
+# The methods that change a dict in place: one called on DEFAULT_CODING makes its pin unreadable.
+DICT_MUTATORS = ("update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__")
 
 
 class Interrupted(BaseException):
@@ -297,23 +306,51 @@ def host_file_drift(repo: Path, commit: str = "HEAD") -> Dict[str, List[str]]:
     return drift
 
 
+def _may_change_pin_dict(node: ast.AST, assignments: Set[int]) -> bool:
+    """Whether ``node`` may change ``DEFAULT_CODING`` other than as one of its module-level assignments
+    (``assignments``, the ids of their targets): another binding of the name, an item assigned or deleted, a method
+    that changes a dict in place, or an import of the name."""
+    def pin_dict(name: ast.AST) -> bool:
+        return isinstance(name, ast.Name) and name.id == CLAUDE_PIN_DICT
+
+    if isinstance(node, ast.Name):
+        return pin_dict(node) and not isinstance(node.ctx, ast.Load) and id(node) not in assignments
+    if isinstance(node, ast.Subscript):
+        return pin_dict(node.value) and not isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.Attribute):
+        return pin_dict(node.value) and node.attr in DICT_MUTATORS
+    if isinstance(node, ast.alias):
+        return CLAUDE_PIN_DICT in (node.name, node.asname)
+    return False
+
+
 def _default_pin(live: Path, commit: str) -> Optional[Dict[str, Any]]:
     """The Claude Code pin in ``commit``'s ``DEFAULT_CODING`` (``CLAUDE_PIN_KEYS``), read from its ``app/config.py``
-    with ``ast``: the commit's code is never imported. None when it cannot be read that way: no such file, one that
-    does not parse, no ``DEFAULT_CODING`` dict literal, or no literal string ``claude_version`` in it."""
+    with ``ast`` as Python leaves it at import: the last module-level ``DEFAULT_CODING = {...}``. The commit's code is
+    never imported. None when it cannot be read that way: no such file, one that does not parse, a last module-level
+    assignment that is not a dict literal or spreads another dict into it, no literal string ``claude_version`` in it,
+    or one of these forms that may change ``DEFAULT_CODING``: another binding of the name (inside a block or a
+    function, an augmented assignment, a ``del``, an import), an item assigned or deleted, or a method that changes a
+    dict called on the name itself. Changes through another name are not seen: an alias of the dict, or a call that
+    changes the dict it is given."""
     try:
         module = ast.parse(_git_bytes(live, "show", f"{commit}:{CLAUDE_PIN_SOURCE}"))
+        last, assignments = None, set()
         for node in module.body:
             targets = (node.targets if isinstance(node, ast.Assign) else
                        [node.target] if isinstance(node, ast.AnnAssign) else [])
-            if any(isinstance(target, ast.Name) and target.id == "DEFAULT_CODING" for target in targets) and isinstance(
-                    node.value, ast.Dict):
-                pin = {key.value: ast.literal_eval(value) for key, value in zip(node.value.keys, node.value.values)
-                       if isinstance(key, ast.Constant) and key.value in CLAUDE_PIN_KEYS}
-                return pin if isinstance(pin.get("claude_version"), str) else None
+            if any(isinstance(target, ast.Name) and target.id == CLAUDE_PIN_DICT for target in targets):
+                assignments.update(id(target) for target in targets)
+                last = node.value if node.value is not None else last
+        if any(_may_change_pin_dict(node, assignments) for node in ast.walk(module)):
+            return None
+        if not isinstance(last, ast.Dict) or None in last.keys:
+            return None
+        pin = {key.value: ast.literal_eval(value) for key, value in zip(last.keys, last.values)
+               if isinstance(key, ast.Constant) and key.value in CLAUDE_PIN_KEYS}
+        return pin if isinstance(pin.get("claude_version"), str) else None
     except Exception:
         return None
-    return None
 
 
 def claude_pin(live: Path, commit: str, own: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
@@ -877,7 +914,8 @@ class Host:
     """What a self-deploy does to this machine; tests replace it.
 
     ``checks`` returns ``{"failure": None or what failed, "canary": "ok" or "skipped"}``, and once they passed,
-    ``new_failing``: the readiness checks failing now that were absent or a warning in the baseline.
+    ``new_failing``: the readiness checks failing now that were absent or a warning in the baseline, and for a skipped
+    canary ``canary_reason``: "Aura was busy", or "inconclusive: <its line>".
     """
 
     def __init__(self, live: Path = LIVE_REPO, repo: Optional[str] = None):
@@ -995,24 +1033,28 @@ class Host:
 
     def replay(self, tree: Path, *, venv: Path) -> Dict[str, Any]:
         """The running workflows replayed on ``tree``'s code, by its ``ops/replay_live.py`` on ``venv``'s python:
-        ``{"replayed": [ids], "failed": {id: error}}``, or ``{"error": why the replay could not run}``."""
+        ``{"replayed": [ids], "failed": {id: error}, "unregistered": {id: type}}``, the last naming the running
+        workflows of types the tree does not register, or ``{"error": why the replay could not run}``."""
         tool = tree / "ops" / "replay_live.py"
         if not tool.is_file():
             return {"error": f"{tree} has no ops/replay_live.py"}
         try:
-            run = subprocess.run([str(venv / "bin" / "python"), str(tool)], cwd=tree, capture_output=True, text=True,
+            run = subprocess.run([str(venv / "bin" / "python"), str(tool)], cwd=tree, capture_output=True,
                                  env={**os.environ, "PYTHONPATH": str(tree)}, timeout=REPLAY_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
             return {"error": f"it did not finish within {REPLAY_TIMEOUT_SEC} s"}
         except OSError as exc:
             return {"error": str(exc)[:300]}
-        lines = run.stdout.strip().splitlines()
+        try:
+            lines = run.stdout.decode().strip().splitlines()
+        except UnicodeDecodeError as exc:
+            return {"error": f"its output is not UTF-8 ({str(exc)[:300]})"}
         try:
             result = json.loads(lines[-1]) if lines else None
         except ValueError:
             result = None
         if not isinstance(result, dict):
-            return {"error": f"exit {run.returncode}: {run.stderr.strip()[-300:]}"}
+            return {"error": f"exit {run.returncode}: {run.stderr.decode(errors='replace').strip()[-300:]}"}
         if run.returncode != 0 or "error" in result:
             return {"error": result.get("error") or f"exit {run.returncode}"}
         return result
@@ -1158,17 +1200,38 @@ def _build_venv(host: Host, task: str, head: str, changed: List[Tuple[str, str]]
     return target
 
 
+def _text(word: Any) -> bool:
+    """Whether ``word`` is a string the deploy's log and result can write: a str that encodes as UTF-8, so one with no
+    lone surrogate, which JSON can carry."""
+    if not isinstance(word, str):
+        return False
+    try:
+        word.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _replay_answer(answer: Any, mappings: Tuple[str, ...] = ("failed",)) -> Dict[str, Any]:
     """A replay's answer as ``_replay_live`` reads it: ``{"error": ...}`` as it is, else ``replayed``, a list of ids,
     and ``mappings``, each a dict: ``failed``, ids with their errors, and from the head's tree ``unregistered``, the
-    running workflows of types it does not register. Any other answer could not come from a replay that ran: it is an
-    error."""
+    running workflows of types it does not register, checked the same way wherever an answer has it. Every id, error and
+    type, and an error answer's error, must be a string the log can write (``_text``). Any other answer could not come
+    from a replay that ran: it is an error."""
     if isinstance(answer, dict) and "error" in answer:
-        return answer
-    if isinstance(answer, dict) and isinstance(answer.get("replayed"), list) and all(
-            isinstance(answer.get(key), dict) for key in mappings):
-        return answer
-    return {"error": f"the replay's answer lacks one of {', '.join(('replayed', *mappings))} ({str(answer)[:100]})"}
+        if _text(answer["error"]):
+            return answer
+        return {"error": f"the replay's error is not a string ({str(answer)[:100]})"}
+    # The live tree's answer names its unregistered workflows too, and the log writes them.
+    if isinstance(answer, dict) and "unregistered" in answer and "unregistered" not in mappings:
+        mappings = (*mappings, "unregistered")
+    if not (isinstance(answer, dict) and isinstance(answer.get("replayed"), list) and all(
+            isinstance(answer.get(key), dict) for key in mappings)):
+        return {"error": f"the replay's answer lacks one of {', '.join(('replayed', *mappings))} ({str(answer)[:100]})"}
+    words = [*answer["replayed"], *(word for key in mappings for pair in answer[key].items() for word in pair)]
+    if not all(_text(word) for word in words):
+        return {"error": f"the replay's answer holds an id, error or type that is not a string ({str(answer)[:100]})"}
+    return answer
 
 
 def _replay_line(code: str, answer: Dict[str, Any]) -> str:
@@ -1334,11 +1397,6 @@ def end_dist_copy(task_id: str, status: str, phase: Optional[str]) -> None:
         drop_dist_copy(task_id)
 
 
-def _touches_openclaw(paths: Iterable[str]) -> bool:
-    """Whether a change of ``paths`` runs OpenClaw's steps in its window: its model policy or its dist patches."""
-    return any(path == POLICY_SOURCE or path in PATCH_SOURCES for path in paths)
-
-
 def _copy_dist(task: str, changed: List[Tuple[str, str]], log: Callable[[str], None]) -> None:
     """Before the change, when OpenClaw's patches or their audit changed: a copy of OpenClaw's dist in the run's
     directory, which a revert restores. Patches are edits in place that nothing else undoes. A copy an earlier launch
@@ -1405,13 +1463,18 @@ def _openclaw_steps(host: Host, task: str, run: Dict[str, Any], paths: List[str]
                     log: Callable[[str], None]) -> None:
     """OpenClaw's side of the window, after the tree and the mirrors: forward, the model policy of the new tree, then
     the patches of the dist and their audit; back, the dist restored from the copy taken before the change, then the
-    policy of the reverted tree, and once both are done the run records it (``openclaw_back``, which ``_rollback``
-    set to False with the revert commit). Each runs only when the change touched its files; a failure raises, so
-    forward it is the deploy's failure, and back it keeps the run reverting (``_reverted``)."""
+    policy of the reverted tree. Each runs only when the change touched its files; a failure raises, so forward it is
+    the deploy's failure, and back it keeps the run reverting (``_reverted``) once the forward steps changed something
+    to undo. The run records that (``openclaw_back`` False) as soon as they did: once the policy returned, since it
+    writes openclaw.json only at its end, and as the patches start, since they edit the dist in place; and back, once
+    both are undone (``openclaw_back`` True)."""
     patches, policy = any(path in PATCH_SOURCES for path in paths), POLICY_SOURCE in paths
     if forward and policy:
-        log(f"applied OpenClaw's model policy (changed {host.apply_openclaw_policy()})")
+        changed = host.apply_openclaw_policy()
+        _save(task, run, openclaw_back=False)
+        log(f"applied OpenClaw's model policy (changed {changed})")
     if forward and patches:
+        _save(task, run, openclaw_back=False)
         host.patch_openclaw()
         log(f"patched and audited {OPENCLAW_DIST}")
     if not forward and patches and _dist_copy(task).is_dir():
@@ -1529,7 +1592,8 @@ def _main_at(live: Path, commit: str) -> bool:
 
 def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] = print) -> Optional[Dict[str, Any]]:
     """The deploy unit's work. Returns the result to record, or None while the run waits: the code-reload lock stayed
-    held, less than ``APPLY_RESERVE_SEC`` of the unit's time is left, or a user task was active (or the idle count
+    held, less than ``APPLY_RESERVE_SEC`` of the unit's time is left, another canary kept the host canary lock for
+    ``CANARY_LOCK_WAIT_SEC`` (before a first window or a resumed one), or a user task was active (or the idle count
     failed) at the final check; the run then keeps its state, and the launcher's next pass tries again.
 
     ``source`` "github" deploys the spec's ``head``, a commit of GitHub's main that CI passed: one the live main already
@@ -1543,9 +1607,10 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
     (``_build_venv``), the copy of the web backends' venv when their requirements change (``_copy_web_venv``) and the
     copy of OpenClaw's dist when its patches change (``_copy_dist``). Then, holding the code-reload lock: the readiness
     baseline, the replay of the running workflows on the head's code and the live code (``_replay_live``), the
-    hand-edit check and, last before the units stop, the strict idle count; then ``applying`` with the venv plan, the
-    switch window (``_switch``), the checks, and on failure the revert window. A run whose state is past ``landed``
-    was killed during or after its change: it resumes from its phase (``_resume``) and runs no step before the change.
+    hand-edit check and, last before the units stop, the host canary lock (``_canary_held``) and the strict idle count;
+    then ``applying`` with the venv plan, the switch window (``_switch``), the checks, and on failure the revert window.
+    A run whose state is past ``landed`` was killed during or after its change: it resumes from its phase (``_resume``)
+    and runs no step before the change.
     """
     task, live = spec["task_id"], host.live
     run = _read_json(state_file(task))
@@ -1623,27 +1688,43 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
         return _apply_when_idle(host, task, run, log)
 
 
+@contextmanager
+def _canary_held(host: Host, log: Callable[[str], None]) -> Iterator[Optional[ExitStack]]:
+    """The host canary lock for a forward switch window, taken within ``CANARY_LOCK_WAIT_SEC``: the stack that holds
+    it, ``canary_lock``, which the window closes once the units started (``_change``), so that the checks' own canary
+    can take it; None, logged as waiting, when another canary kept it."""
+    with ExitStack() as stack:
+        if not stack.enter_context(host.hold(CANARY_LOCK, CANARY_LOCK_WAIT_SEC)):
+            log(f"waiting: {CANARY_LOCK} stayed held for {CANARY_LOCK_WAIT_SEC} s by another canary")
+            yield None
+            return
+        log(f"holding {CANARY_LOCK}")
+        yield stack
+
+
 def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
                      log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
-    """From the time reserve on: the reserve, the final strict count, ``applying`` (with the venv plan, which the log
-    names too), then the change. A resumed run still at ``old`` that waits here goes back to its phase before
-    ``applying``, like a run that never reached it, unless its venv link no longer points at its recorded previous
-    venv (killed between the switch and the fast-forward): it then stays ``applying`` until its window completes."""
+    """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count,
+    ``applying`` (with the venv plan, which the log names too), then the change. A resumed run still at ``old`` that
+    waits here goes back to its phase before ``applying``, like a run that never reached it, unless its venv link no
+    longer points at its recorded previous venv (killed between the switch and the fast-forward): it then stays
+    ``applying`` until its window completes."""
     reserved = host.elapsed() <= DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC
     if not reserved:
         log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
             "for the change")
-    if not reserved or not _idle(host, log):
-        if run.get("phase") == "applying" and not _venv_moved(host.live, run):
-            _save(task, run, phase=_before_applying(run))
-        return None
-    _save(task, run, phase="applying")
-    plan = run.get("venv")
-    if plan:
-        # In the log too, so a plan whose state is lost later is still on record.
-        log(f"venv plan: target {plan['target']}, previous {plan['previous']}"
-            + (f", adopt {plan['adopt']}" if plan["adopt"] else ""))
-    return _change(host, task, run, log)
+    with _canary_held(host, log) if reserved else nullcontext() as canary_lock:
+        if canary_lock is None or not _idle(host, log):
+            if run.get("phase") == "applying" and not _venv_moved(host.live, run):
+                _save(task, run, phase=_before_applying(run))
+            return None
+        _save(task, run, phase="applying")
+        plan = run.get("venv")
+        if plan:
+            # In the log too, so a plan whose state is lost later is still on record.
+            log(f"venv plan: target {plan['target']}, previous {plan['previous']}"
+                + (f", adopt {plan['adopt']}" if plan["adopt"] else ""))
+        return _change(host, task, run, log, canary_lock)
 
 
 def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
@@ -1658,26 +1739,42 @@ def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
             stopped_file(task).unlink(missing_ok=True)
         return _apply_when_idle(host, task, run, log)
     if phase in ("applying", "merged", "restarted") and now == run["head"]:
-        return _change(host, task, run, log)
+        if phase == "restarted":
+            return _change(host, task, run, log)
+        with _canary_held(host, log) as canary_lock:
+            return None if canary_lock is None else _change(host, task, run, log, canary_lock)
     if phase == "reverting" and now in (run["head"], run.get("revert")):
         return _rollback(host, task, run, log)
     _start_again(host, task, run["affected"], log)
     summary = f"The live main is {now[:12]}, which this deploy did not make; please check it."
+    # A copy has one place per task, which the task's next run takes over: that run may replace or remove it once it
+    # is queued (GitHub's main, by the watcher).
+    owner = "GitHub's main" if task == MAIN else f"task {task}"
+    until = f"until the next deploy of {owner} is queued"
     if _web_venv_copy(task).is_dir():
-        summary += (f" The web backends' venv from before this deploy is kept at {_web_venv_copy(task)}, to be renamed "
-                    f"back to {WEB_VENV} by hand if it is needed.")
+        summary += (f" The web backends' venv from before this deploy is kept at {_web_venv_copy(task)} {until}, to be "
+                    f"renamed back to {WEB_VENV} by hand before then if it is needed.")
     if _dist_copy(task).is_dir():
-        summary += (f" OpenClaw's dist from before this deploy is kept at {_dist_copy(task)}, to be put back over "
-                    f"{OPENCLAW_DIST} by hand (deploy.restore_tree) if it is needed.")
+        summary += (f" OpenClaw's dist from before this deploy is kept at {_dist_copy(task)} {until}, to be put back "
+                    f"over {OPENCLAW_DIST} by hand (deploy.restore_tree) before then if it is needed.")
     return {"status": "failed", "summary": summary}
 
 
-def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
+def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None],
+            canary_lock: Optional[ExitStack] = None) -> Optional[Dict[str, Any]]:
     """The switch window (unless the run restarted its units already), then the checks: the result, or None while the
-    API's drain found a task. A failure once the tree moved is a rollback; one before it is raised."""
+    API's drain found a task. ``canary_lock`` holds the host canary lock for the window and is closed once the window
+    is left, before the checks run their own canary. A failure once the tree moved is a rollback; one before it is
+    raised."""
     try:
-        if run["phase"] != "restarted" and _switch(host, task, run, "forward", log) is None:
-            return None
+        if run["phase"] != "restarted":
+            try:
+                moved = _switch(host, task, run, "forward", log)
+            finally:
+                if canary_lock is not None:
+                    canary_lock.close()
+            if moved is None:
+                return None
         checked = host.checks(run["affected"], run["baseline"])
     except Exception as exc:
         # A rollback only once the tree moved, by the live main; a main that cannot be read raises, and the run's
@@ -1693,7 +1790,15 @@ def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     old, head, restarted = run["old"], run["head"], run["affected"]
     _prune_venvs(host, run, log)
     drop_web_venv_copy(task)
-    canary = "the canary passed" if checked["canary"] == "ok" else "the canary was skipped because Aura was busy"
+    # A skipped canary never fails the deploy: Aura was busy, or it was inconclusive (its task lost the canary slot,
+    # or another canary held the canary lock), as its reason says.
+    reason = checked.get("canary_reason")
+    if checked["canary"] == "ok":
+        canary = "the canary passed"
+    elif reason and reason.startswith(deploy_checks.INCONCLUSIVE):
+        canary = f"the canary was inconclusive ({reason.removeprefix(deploy_checks.INCONCLUSIVE)})"
+    else:
+        canary = "the canary was skipped because Aura was busy"
     new_failing = checked.get("new_failing") or []
     tightened = (f" New or tightened readiness checks fail on this host: {', '.join(new_failing)}; they did not count "
                  "against the deploy." if new_failing else "")
@@ -1701,8 +1806,8 @@ def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     installs = (f" Files under {UNIT_DIR} changed ({', '.join(units)}): the deploy does not install them; an "
                 "operator reviews them, runs ops/install_units.py, then --apply --head with the sha it printed, in "
                 "an idle window." if units else "")
-    return {"status": "deployed", **_shipped(host, run), "canary": checked["canary"], "units": units,
-            "new_failing": new_failing,
+    return {"status": "deployed", **_shipped(host, run), "canary": checked["canary"],
+            **({"canary_reason": reason} if reason else {}), "units": units, "new_failing": new_failing,
             "summary": f"Deployed {head[:12]} to main. Restarted {', '.join(restarted) or 'nothing'}; health and "
             f"readiness passed and {canary}.{tightened}{_replay_note(run)}{installs}"}
 
@@ -1739,20 +1844,17 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
     summary and the next still runs, so the revert always reaches GitHub. What the publish did is recorded, so a
     resumed rollback publishes no second time; only a publish that failed with an error is tried again. A revert
     window that raised before the host was back (``_reverted``: the tree at the revert commit, the venv link at the
-    recorded previous venv, the web backends' venv copy renamed back, OpenClaw's dist and policy undone) is not the
-    end: once the revert is published, its error is raised, so the run keeps ``reverting``, the escape is counted, and
-    the next idle pass resumes the window (three such escapes leave the run stuck, ``end_dead_runs``). The re-check
-    leaves ``claude_direct`` out while the revert waits on GitHub: its clause that GitHub's main contains the live main
-    fails until the revert merges there."""
+    recorded previous venv, the web backends' venv copy renamed back, and OpenClaw's dist and policy undone when the
+    forward window changed it) is not the end: once the revert is published, its error is raised, so the run keeps
+    ``reverting``, the escape is counted, and the next idle pass resumes the window (three such escapes leave the run
+    stuck, ``end_dead_runs``). The re-check leaves ``claude_direct`` out while the revert waits on GitHub: its clause
+    that GitHub's main contains the live main fails until the revert merges there."""
     live, head, failure, restarted = host.live, run["head"], run["failure"], run["affected"]
     if not run.get("revert"):
         revert = _git(live, "-c", "user.name=RMP deploy", "-c", "user.email=rmp@aura.local", "commit-tree",
                       f"{run['old']}^{{tree}}", "-p", head, "-m",
                       f"Revert {head[:12]}: the deploy's checks failed ({failure[:200]})").strip()
-        # OpenClaw's side is undone only once the revert window says so: until then the revert is not in place.
-        touched = _touches_openclaw(path for _, path in changes(live, run["old"], head))
-        undo = {"openclaw_back": False} if touched else {}
-        _save(task, run, revert=revert, **undo)
+        _save(task, run, revert=revert)
     revert, units = run["revert"], ", ".join(restarted) or "nothing"
     unmoved: Optional[Exception] = None
     try:
@@ -1767,8 +1869,8 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
         published = _publish_revert(host, revert, head, failure, log)
         _save(task, run, published=published)
     if unmoved is not None:
-        log("the revert is not in place yet (the live main, the venv link or the web backends' venv); the run keeps "
-            "reverting, and the next idle pass resumes it")
+        log("the revert is not in place yet (the live main, the venv link, the web backends' venv or OpenClaw's dist "
+            "and policy); the run keeps reverting, and the next idle pass resumes it")
         raise unmoved
     try:
         still = host.checks(restarted, run["baseline"],
@@ -1792,8 +1894,8 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
 def _reverted(live: Path, task: str, run: Dict[str, Any]) -> bool:
     """Whether a revert window that raised left the host where the revert puts it: the live main at the revert commit
     (False when it cannot be read), the venv link at the recorded previous venv, the web backends' venv copy from
-    before the change renamed back, and OpenClaw's side undone when the change touched it (its dist restored and the
-    policy applied again, ``openclaw_back``)."""
+    before the change renamed back, and OpenClaw's side undone when the forward window changed it (its dist restored
+    and the policy applied again, ``openclaw_back``)."""
     return (_main_at(live, run["revert"]) and not _venv_moved(live, run) and not _web_venv_copy(task).exists()
             and run.get("openclaw_back") is not False)
 

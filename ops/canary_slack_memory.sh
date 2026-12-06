@@ -2,7 +2,7 @@
 # Live Slack memory canary: create task, verify completion, grep session for process memory usage.
 set -euo pipefail
 
-RMP_ROOT="/root/.openclaw/rmp"
+RMP_ROOT="${RMP_ROOT:-/root/.openclaw/rmp}"
 SETTINGS="${RMP_ROOT}/settings.json"
 API_KEY="${RMP_API_KEY:-$(python3 -c "import json; print(json.load(open('${SETTINGS}'))['api_key'])")}"
 SESSION_DIR="${OPENCLAW_SESSIONS:-/root/.openclaw/agents/main/sessions}"
@@ -36,6 +36,20 @@ if [[ "${USER_SLOTS}" =~ ^[1-9][0-9]*$ ]]; then
   cd "${RMP_ROOT}" && ./venv/bin/python -c "
 from app.production.canary_sentinel import maybe_mark_memory_canary_deferred
 maybe_mark_memory_canary_deferred(reason='user_llm_slots', active_users=int('${USER_SLOTS}'))
+" || true
+  exit 0
+fi
+
+# One canary at a time on the host (ops/canary.sh takes the same lock): held from here to the last poll and released
+# before each sentinel call, whose recovery canary takes it too. Like the hourly timer, this canary skips while another
+# one holds it.
+LOCK="${RMP_CANARY_LOCK:-/run/rmp-canary.lock}"
+exec 8>"${LOCK}"
+if ! flock -n 8; then
+  echo "CANARY SKIP: another canary is running — deferring memory canary"
+  cd "${RMP_ROOT}" && ./venv/bin/python -c "
+from app.production.canary_sentinel import maybe_mark_memory_canary_deferred
+maybe_mark_memory_canary_deferred(reason='another_canary', active_users=0)
 " || true
   exit 0
 fi
@@ -158,6 +172,7 @@ print(json.dumps({
   if [[ "$MEMORY_OK" -eq 1 && "$PROMPT_OK" -eq 1 && "$SEARCH_BAD" -eq 0 ]]; then
     echo "NOTE: memory transcript checks passed; task did not reach completed (likely workflow timeout/stuck)"
   fi
+  exec 8>&-
   if [[ "${RMP_CANARY_SKIP_SENTINEL:-0}" != "1" ]]; then
     (
       cd "${RMP_ROOT}"
@@ -169,6 +184,7 @@ fi
 
 if [[ "$SEARCH_BAD" -eq 1 ]]; then
   echo "CANARY FAIL: workspace memory_search dominance"
+  exec 8>&-
   (
     cd "${RMP_ROOT}"
     ./venv/bin/python -m app.production.canary_sentinel --trigger memory_canary
@@ -194,6 +210,7 @@ print(json.dumps({
   'finished_at': datetime.datetime.utcnow().isoformat() + 'Z',
 }))
 " > "${RESULT_FILE}"
+  exec 8>&-
   if [[ "${RMP_CANARY_SKIP_SENTINEL:-0}" != "1" ]]; then
     (
       cd "${RMP_ROOT}"
@@ -220,6 +237,7 @@ print(json.dumps({
 }))
 " > "${RESULT_FILE}"
   echo "Wrote ${RESULT_FILE} (not claiming recall is proven)"
+  exec 8>&-
   if [[ "${RMP_CANARY_SKIP_SENTINEL:-0}" != "1" ]]; then
     (
       cd "${RMP_ROOT}"
