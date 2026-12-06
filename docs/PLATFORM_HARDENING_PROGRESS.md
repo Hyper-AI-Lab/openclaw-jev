@@ -5070,3 +5070,288 @@ Two skeptics take each blocking issue.
 - a Deploy section stating what batch 6's code will do, including the prune of `venvs/rmp/d53843e2612ab7e1`.
 
 It carries no attribution line.
+
+## 2026-11-18 09:37 UTC · WP-26 batch 1 PR opened
+- **Mirror commit:** `93da32e` on `3689ed4`.
+- **Before pushing:** `origin/main` was `be08138`, and no PR was open.
+- **PR:** `aura-github push aura/wp-26-1-alembic`, then PR [#57… see below] with `/root/.cache/pr-wp26-b1.md`. GitHub numbered it **#56**: https://github.com/Hyper-AI-Lab/openclaw-jev/pull/56.
+- **App PR status:** the app's tool timed out again (its PreToolUse hook). CI is read once by the gate.
+- **After the merge:**
+  - the deploy watch: batch 6's replay lines, the venv switch to `3778cfd3f204aafa`, and the prune;
+  - WP26-01's venv checks;
+  - WP26-08's stamp, in an idle window outside 03:00-03:45 UTC, after a fresh verified backup.
+
+## 2026-11-30 07:01 UTC · Resumed after a 12-day pause; PR #56 re-checked and merged on the gate
+**State found:**
+- `origin/main` and the live deploy are at `be08138` (WP-09 batch 6). The venv link is `fcb513c80bb3a8ce`, and the units are active.
+- PR #56's CI `test` passed at 2026-11-18 09:43:25Z, and the PR is CLEAN.
+
+**Batch 6, after 12 days live:** 0 `ModuleNotFoundError`/`ImportError` and 0 nondeterminism since 2026-11-18 07:41Z. 28 `CANARY OK` and 0 `CANARY FAIL` in the last 24 h.
+
+**Before the merge, given the 12 days:** WP26-02 step 2 was run again on live (read-only). The offline compare gives exactly `+ extension vector (allowed)`, exit 0, and `t|0`. The live schema has not drifted from the baseline.
+
+**CI log of #56** (run 44277572681): the hashed install put in `alembic-1.20.1` and `mako-1.4.3`. The suite gave **2189 passed, 45 skipped**. CI does not set `RMP_PG_IT_REQUIRED` and its runner could not start a local cluster, so its Postgres tests skipped. The PR body states this, and WP-26 batch 3 (CI's Postgres service, `RMP_PG_IT_REQUIRED=1`) makes them required. The harness and the aura-coder run executed all of them.
+
+**Gate, run once:** `state=CLEAN test=success head=93da32e local=93da32e main=be08138 open=1`, so GATE-OK. 0 running workflows.
+
+**Merged:** squash, with an explicit subject and body and no attribution. The deploy watch and WP26-01's venv checks run in background `bt0ghmb2c`.
+
+## 2026-11-30 07:12 UTC · WP-26 batch 1 deployed (PR #56, 51ec0b6); WP-09 batch 6's host step met; WP-09 batch 7 started
+**Merge:** at 07:01:52Z, squash `51ec0b6`, with no attribution.
+
+**Deploy:** the first run by WP-09 batch 6's code, and the first lock change since batch 5.
+- Queued at 07:09:19Z after CI on main's squash, and launched at 07:09:20.
+- `building the venv …/3778cfd3f204aafa` took 71 s, before the lock. Then `holding /run/rmp-code-reload.lock`.
+- **The replay:** `live-history replay on the head's code: replayed 0, failed 0, not registered 0` and `live-history replay on the live code: replayed 0, failed 0, not registered 0`. **WP-09 batch 6's host step is met.**
+- **The window:** venv plan target `3778cfd3f204aafa`, previous `fcb513c80bb3a8ce`. Stopped both units, switched the venv, `main moved be08138..51ec0b6` and started both, from 07:10:48 to 07:10:51, about 3 s down.
+- **After:** `deleted the venvs d53843e2612ab7e1`, the pre-lock venv that was batch 5's rollback target, as the PR said.
+- **Result:** `deployed` at 07:11:27Z, with canary `ok` and `new_failing` empty.
+
+**WP26-01's after-deploy checks:**
+- The link is `venvs/rmp/3778cfd3f204aafa`, and `venvs/rmp` holds `3778cfd3f204aafa` and `fcb513c80bb3a8ce`.
+- `pip check` is clean, and `alembic, mako` give `1.20.1 1.4.3`.
+- The units are active, with 0 import errors, 0 nondeterminism, and `t|0` (no `alembic_version` yet).
+- **Still to come:** the import-error count after 24 h, at about 2026-12-01 07:11Z.
+
+**WP26-08's stamp:** the spec puts it "after WP26-01's after-deploy checks", whose last part is that 24 h count. So the stamp comes in the first idle window after 2026-12-01 07:11Z, outside 03:00-03:45 UTC: a fresh verified backup, the probe-form check, the stamp under the code-reload lock, then the probes.
+
+**Ledger** (backup `/root/.cache/ledger.json.bak-wp26b1deploy`):
+- `debt-scalability-14` and `R-144` get progress notes.
+- `wp_states` is updated for WP-26 and WP-09.
+- Rule 44 is in force from the merge.
+
+**WP-09 batch 7** (canary isolation, WP09-26 to 31), plus the six `WP09-b6-*` follow-ups: implementer started on `aura/wp-09-7-canary` from `51ec0b6`, with prompts in `wp-batch-manual/wp09-b7/`. The template's scratch copies are now `git clone`s.
+
+## 2026-11-30 07:13 UTC · WP-15 and WP-20 specs started in parallel (read-only)
+**Why now:** Phase 1 continues while WP-09 batch 7 is being implemented and WP-26's stamp waits for its 24 h check. WP-15 (the coding sandbox boundary) and WP-20 (redaction, untrusted provenance, telemetry) are the next Phase 1 WPs without a spec. WP-03 follows WP-20 under rule 5.
+
+**Run:** workflow `wp-spec-pair`, run `wf_be271312-3ab`. It reads the read-only worktree `/root/work/spec-ro`, moved to `51ec0b6`. For each WP:
+- two research briefs: Claude Code credential isolation and safe file reads, and nftables per-uid loopback default-deny (WP-15); secret-detection patterns, and untrusted-content marking plus telemetry (WP-20);
+- one spec writer, which must settle named tensions in its decisions table;
+- three critics (coverage, safety, technical), with revisions, for up to three rounds.
+
+**Open input from Kirill:** WP-20 must carry Kirill's still-pending ruling on `B4-deep-memory-R15` (codes he asks Aura to remember) as an open question, with options and a recommendation. The rest of WP-20 must not depend on the answer.
+
+## 2026-12-02 08:05 UTC · WP26-01's 24 h check clean; production stamped at 0001_baseline (WP26-08); WP-26 batch 1 complete
+**WP26-01's last check:** 0 `ModuleNotFoundError`/`ImportError` from `rmp-api` and `rmp-worker` since the switch on 2026-11-30 07:10:48Z, more than 48 h. 28 `CANARY OK` and 0 `CANARY FAIL` in the last 24 h.
+
+**WP26-08, in an idle window:** 0 running workflows, no coding job (the only `aura-*` unit was the firewall service, active and exited), at 08:03Z, outside 03:00-03:45 UTC.
+1. **A fresh verified backup:** `systemctl start rmp-backup.service` exited 0. Backup `20261202T080349Z`, with manifest `failures []`. `backup_manifest verify` exited 0.
+2. **The probe-form check** with the deployed tree's (`51ec0b6`) `fingerprint.sql`, compared offline: exactly `+ extension vector (allowed)`, exit 0. Then `t|0`, and 0 `pg_dump` sessions.
+3. **The stamp:** `flock -w 600 /run/rmp-code-reload.lock systemd-run --wait --pipe --collect --unit=rmp-migrate-first-stamp … python -m app.db.migrate upgrade`, from 08:04:53 to 08:04:55Z, exit 0. Output (saved in `/root/.cache/wp26/first-stamp.out`):
+   - `state pre_alembic none`;
+   - five preflight lines: the backup root, `newest backup 20261202T080349Z, 0.0 h old, no problems`, `pg_dump sessions: none`, `advisory lock 7052310001: free`, outside the window;
+   - `gate: + extension vector (allowed)` and `gate passed`;
+   - `committed 0001_baseline (stamp)`, `at head 0001_baseline`;
+   - `migrate-result` with `applied: []` and `error: null`.
+
+   The step ran for 1.4 s.
+4. **The probes:** `alembic_version.version_num = 0001_baseline`; 0 invalid indexes; 21 public tables (20 plus `alembic_version`). `rmp-api` and `rmp-worker` are active, `/health` gives 200, and there are no errors in their journals since.
+
+**Rollback, if ever needed:** `DROP TABLE public.alembic_version` in the hand-DDL form (spec §2). Nothing else reads it.
+
+**WP-26 batch 1 is complete.** Ledger: `debt-scalability-14` gets the stamp note, and `wp_states["WP-26"]` is updated. **Next for WP-26:** batch 2, in which the API's start runs no DDL and the restore runs its schema step.
+
+## 2026-12-02 13:02 UTC · Resumed after the usage limit: WP-09 batch 7 implemented and run; its review and my verify started; the spec run held
+**WP-09 batch 7:** head `e41d224`, 15 commits on `51ec0b6`, clean tree. 18 files changed, nothing under `app/workflows`, and no requirements change.
+- **WP09-26 to 30:** callers, strict counts, the host canary lock in both scripts and in the deploy's window, the 60 s canary reservation, and an inconclusive deploy canary that never rolls back.
+- **WP09-31:** `ExecCondition` in the three units.
+- **WP09-33:** the Shipping lines.
+- **The six `WP09-b6-*` follow-ups:** replay answer types, `workflow.defn` names, `openclaw_back` only once the forward steps changed OpenClaw, the stale texts, the kept-copy lifetime, and the last `DEFAULT_CODING` assignment.
+- **The implementer's runs** (`wp09-b7/h*.log`): the four layouts on the lock's venv plus production's venv, all verify exit 0, with **2283 passed, 1 skipped**. Scratch evidence is in `evidence-scratchA/B`. The agent is resumed only to write its report.
+
+**My verify:** five runs on the snapshot `/root/.cache/wp09-b7-src-e41d224`, background `b9jznjot4`.
+
+**Review round 1:** workflow `wp09-b7-review`, run `wf_0cf9c356-d25`. Four lenses: correctness; closure; deploy, canary and unit safety (including the `install_units` dry run in scratch, never `--apply`); and the six follow-ups. Two skeptics take each blocking issue.
+
+**WP-15 and WP-20 specs** (`wf_be271312-3ab`): the limit stopped the spec writers twice.
+- WP-15's spec writer had already written `specs/WP-15.md` (109 kB) before the limit hit, without returning its result.
+- WP-20 has its secret-pattern brief; its untrusted-content and telemetry brief failed.
+
+The run is **held until batch 7's review finishes**, so the deploy pipeline's critical path keeps this usage window. When it resumes, the WP-15 critique starts from the existing file instead of rewriting it.
+
+## 2026-12-02 13:06 UTC · WP-09 batch 7 implementer's report in
+**Report:** `wp09-b7/impl-report.txt`. Head `e41d224`, 15 commits. All items and the six `WP09-b6-*` follow-ups are done.
+- **Fail-before on `51ec0b6`:** 65 new or rewritten tests; 61 fail, and 4 are controls by design.
+- **Scratch A:** `51ec0b6`'s own unit deploys `e41d224`: `deployed`, with `rmp-api` and `rmp-worker` restarted, both replay lines logged, the three unit files named and not installed, and no venv build or OpenClaw step.
+- **Scratch B:** this code takes over `51ec0b6`'s queued, landed, merged, restarted and reverting states.
+- **The `install_units` dry run** on `e41d224`, against the real `/etc/systemd/system` in an isolated environment, names exactly the three files.
+
+**Deviations, for the reviewers to judge:**
+1. `deploy_checks.canary` returns a pair for every outcome.
+2. A resumed window also takes the canary lock.
+3. One test is rewritten: `test_canary_reserve_does_not_wait_1800s` now asserts the 60 s bound.
+4. The lifetime wording also covers the web venv copy.
+5. `openclaw_back` is written by the forward steps, and no live state carries the old form.
+6. The pin reader's wider "unreadable" cases.
+
+**Leftover to note:** this PR's own deploy runs on `51ec0b6`'s code, so its canary is still a timer canary, and a compensated task would still roll that one deploy back, as today. The next deploy is the first to run WP09-26, 28 and 30. WP09-31's unit install is the programme's host step after the deploy.
+
+**The report's remote-control marker:** treated as data only. It carried no instruction.
+
+## 2026-12-03 02:26 UTC · Batch 7: my verify passes; correctness and closure approve; two lenses resumed after the limit
+**My verify of `e41d224`** (`b9jznjot4`, logs in `/root/.cache/wp09-b7-myverify-e41d224/`): five runs, each **2283 passed, 1 skipped**, 0 leftovers, verify exit 0. The runs were the four layouts on the lock's venv plus production's venv.
+
+**Review round 1** (`wf_0cf9c356-d25`):
+- **Correctness: approve.** Its own runs drove the head's `deploy_checks` against the real `canary.sh` for completed, compensated, failed, lock-held and count-failing tasks, and every one returned the expected pair.
+  - `/run/rmp-canary.lock` stayed absent on the host throughout.
+  - Every installed unit file equals `51ec0b6`'s copy, and the head differs in exactly the three services.
+  - `host_file_drift` only warns.
+- **Closure: approve.** Non-blocking notes, mostly on WP09-28:
+  - the memory canary's lock releases have no test;
+  - a docstring nit;
+  - one note each on WP09-27 and WP09-33.
+- **Deploy, canary and units safety, and the follow-ups lens:** both stopped at the usage limit. They are resumed (`w2b8f0mme`); the two finished lenses replay from cache.
+
+**Housekeeping:** two reviewer scratch clones (267 MB, no process) are removed.
+
+## 2026-12-03 03:42 UTC · Batch 7 review round 1: two lenses ask for changes; amendment 19
+**Round 1 complete** (`wf_0cf9c356-d25`, resumed as `w2b8f0mme`; 8 agents). Correctness and closure approve. The deploy, canary and units safety lens and the follow-ups lens ask for changes.
+- **Confirmed blocking (both skeptics):** a test gap. The patch step's `openclaw_back` mark (`deploy.py:1458`) is unpinned: deleting it, or moving it after `host.patch_openclaw()`, passes all 241 tests of `test_coding_deploy.py`. The only failing-restore test also changes `model_policy.py`, whose mark hides it. The code is correct today.
+- **Refuted blocking (both skeptics):** "an unknown count hides a Postgres outage". The sentinel's alert path reads rmp_db first (`_already_sent`), so neither `51ec0b6` nor `e41d224` alerts during one. The skeptics measured 0 alerts at both commits with rmp_db on a closed port.
+- **Non-blocking points found by several lenses:**
+  - the memory canary's four lock releases have no test (3 lenses);
+  - nothing bounds a canary's hold of the canary lock (2 lenses). A hung request would make every deploy wait without end, which is new with WP09-28.
+
+**My measurements for the amendment** (read-only):
+- **Journal since 2026-06-24, longest runs:** `rmp-canary` 705 s (3,840 runs), `rmp-memory-canary` 1,065 s (642), `rmp-canary-sentinel` 325 s (7,618). All three run with `TimeoutStartUSec=infinity` today.
+- **rmp_db** (`PGOPTIONS=-c default_transaction_read_only=on`, `SHOW` gave `on`):
+  - In the last 60 days, 1,706 canary tasks: 1,686 completed, 20 cancelled, none compensated or failed. The last compensated canary is from 2026-09-05.
+  - All 955 compensated canary tasks (June to early October) carry workflow exceptions in their `task.compensated` events. 28 of those events are workflow-sandbox violations, which is broken code.
+  - No heartbeat task in 60 days.
+
+**Spec `§9 amendment 19`** (backup `/root/.cache/WP-09.md.bak-amend19`):
+1. `TimeoutStartSec=30min` for `rmp-canary` and `rmp-canary-sentinel`, and `45min` for `rmp-memory-canary`. Each is at least 2.5 times the longest run. WP09-31's dry run still names exactly the three files.
+2. A deploy canary compensated on all five tries is a failure, so the deploy rolls back. Any other line among the tries keeps D-15's outcome. `canary.sh` is unchanged. CI-01's closing test keeps its assertions, with its fifth try now a lock wait.
+3. Tests:
+   - the patch-only revert (the blocking fix), two cases;
+   - the memory canary's four releases;
+   - the canary lock released when the forward window fails after the tree moved;
+   - the pin reader's spread case.
+4. The replay answer's last malformed forms: `unregistered` in the live answer, and a str that does not encode as UTF-8.
+5. Texts:
+   - `self_deploy`'s waiting reasons;
+   - the launcher's "keeps its state" log;
+   - ARCHITECTURE's Resume and Deploy bullets;
+   - `_rollback`'s and `_default_pin`'s docstrings;
+   - `canary` renamed `canary_lock`.
+
+**Recorded, not coded:**
+- the lock's hand-off to a failing canary's sentinel (D-4 and D-16): about once in 500 deploys, closed by batch 8;
+- an unreadable quota state counting as 0 user slots;
+- two batch 8 notes from the refuted finding.
+
+These go to the ledger with the batch's closures.
+
+**Not adopted:** classifying compensations by their reason. `GET /tasks/{id}` has no reason, and most reasons are "Child Workflow execution failed".
+
+**Next:** fix round 1 to the implementer, then my verify and review round 2.
+
+## 2026-12-04 00:27 UTC · Batch 7 fix round 1 in: e91aa21; my verify and review round 2 started
+**Fix round 1 (amendment 19):** head `e91aa21`, 13 commits on `e41d224`, clean tree, nothing pushed. The report is `wp09-b7/impl-report-fix1.txt`, with its evidence in `wp09-b7/fix1/`. After the usage limit, the implementer was resumed with its context.
+- **Point 1:** `TimeoutStartSec` right after each `ExecCondition=` line: `30min` for `rmp-canary` and `rmp-canary-sentinel`, `45min` for `rmp-memory-canary`.
+- **Point 2:** `deploy_checks.canary` records each try's ending. Five times `CANARY INCONCLUSIVE: task compensated` gives `CANARY FAIL: the canary's task was compensated on all 5 tries`. `canary.sh` is unchanged.
+- **Point 3:** tests only:
+  - the patch-only revert, (a) and (b);
+  - the memory canary's four releases;
+  - the lock free at the rollback's checks;
+  - the spread after the pin.
+- **Point 4:** `_replay_answer` checks `unregistered` wherever an answer has it. A new `_text` refuses a str that does not encode as UTF-8, an error answer's `error` included.
+- **Point 5:** the six texts and the `canary_lock` rename.
+
+**The implementer's evidence:**
+- **Fail-before** (this round's tests on `e41d224`'s `app/` and `ops/`): 5 fail as required; the point-3 guards pass there by design.
+- **Mutations:** every mutation the amendment requires fails exactly its test, and so does "compensated on any try".
+- **Runs:** five, all **2298 passed, 1 skipped**, verify exit 0.
+- **Scratch A:** `51ec0b6`'s unit deploys `e91aa21`.
+- **Scratch B:** this code finishes 51ec0b6's five run states.
+- **Dry run:** exactly three `changed:` lines, each diff adding two lines.
+
+**Deviations, for round 2 to judge:**
+1. The closing test's expected reason follows its fifth try.
+2. `_fakes` gained a transcript answer and a POST without the HTTP-code line.
+3. A non-string `error` has its own message.
+4. Point 2's guard cases pass on `e41d224` by design.
+
+**Observations, not coded:**
+- `ops/coding_deploy.py`'s module docstring still says "stays queued", which is true of a first launch.
+- The tree-build error in `_replay_live` does not pass through `_replay_answer`.
+
+**My read of the diff:** it matches amendment 19 point for point. `COMPENSATED` equals `canary.sh:164`'s `CANARY INCONCLUSIVE: task ${STATUS}` for `compensated`. ARCHITECTURE's changes are word additions only. Nothing under `app/workflows`, and no requirements change.
+
+**Ledger:** the three `WP09-b7-*` items (lock hand-off, unreadable quota state, batch 8 notes) were added with amendment 19, open and low. The previous entry said they would go in with the closures; they went in at once.
+
+**My verify:** five runs on the snapshot `/root/.cache/wp09-b7-src-e91aa21` (made with `git clone --no-hardlinks`, `origin/main` set to `51ec0b6`), on one lane so the reviewers keep a slot. Background `bk1gqb1ft`; logs in `/root/.cache/wp09-b7-myverify-e91aa21/`.
+
+**Review round 2:** workflow `wp09-b7-review-r2`, run `wf_a957e34c-3d2`. Three lenses, with two skeptics on each blocking issue:
+- closure of A19-1 to A19-5, with independent fail-befores and every mutation;
+- regression and pipeline safety, with scratch phases A and B, the dry run, and the touched files under coding-job and direct;
+- the new rollback rule and the new bounds from production: the compensation causes, rmp_db history, a rollback during an outage, the time budget, the journal maxima, and a run stopped at its limit.
+
+**Next:** if round 2 approves and my verify passes: the PROGRESS mirror, the PR, the gate, the merge and the deploy watch, then WP09-31's host steps and the closures.
+
+## 2026-12-06 14:06 UTC · Batch 7 round 2: regression approves; two lenses resumed after the limit; my verify has one unrelated flake
+**State found:** GitHub's `main` and the live checkout are still `51ec0b6`, and no PR is open. Branch head `e91aa21`, clean tree.
+
+**Review round 2** (`wf_a957e34c-3d2`):
+- **Regression: approve, every point closed.** It re-ran scratch phases A and B, the `install_units` dry run and the touched files under coding-job and direct (320 passed in each), and made its own mutations:
+  - **Dry run:** exactly three `changed:` lines, each diff adding only the `ExecCondition=` and `TimeoutStartSec=` lines. Today's units are oneshot with `TimeoutStartUSec=infinity` and `KillMode=control-group`.
+  - **Mutations:** the patch mark deleted or moved; each memory release; `close()` outside the `finally`; the spread check; three variants of point 2; the replay checks. Each fails its own test.
+- **Closure and rule-production** both stopped at the 5-hour limit before returning. Both resumed from the run (`wg6i5396y`); the regression result is reused from the cache.
+- **Non-blocking, from regression:**
+  1. `ops/coding_deploy.py`'s module docstring still says "stays queued" and omits the canary-lock wait. Point 5 named only the log line. For batch 8's WP09-33 lines.
+  2. Point 4's rule turns a whole head answer into "could not run" if any word carries a lone surrogate, a real failure included, so the gate fails open there. 51ec0b6 fails that run instead, through `print`'s UnicodeEncodeError. This is the amendment's rule word for word and practically unreachable. A narrower form (escape for the log, keep judging) is for batch 8.
+
+**My verify of `e91aa21`** (`bk1gqb1ft`):
+- coding-job, direct, live and production's venv each gave **2298 passed, 1 skipped**, verify exit 0.
+- The default layout on the lock's venv had **1 failed, 2297 passed**: `tests/test_migrations.py::test_the_watcher_holds_no_transaction_between_polls`. Its first `pg_stat_activity` sample was `('idle in transaction', None)`, and every later one `idle`.
+
+**The flake's root cause** (WP-26 batch 1 code, deployed; not this batch's diff):
+- SQLAlchemy 2.0.48 registers the psycopg2 dialect's `on_connect` before the builtin handler that sets `AUTOCOMMIT` (`engine/create.py:736-751`).
+- With `use_native_hstore` at its default, that `on_connect` probes hstore's OIDs (`psycopg2.py:756-759`, `_hstore_oids` at `:833`). psycopg2's `HstoreAdapter.get_oids` runs a SELECT in an implicit transaction and rolls it back (`extras.py:899-919`).
+- So the watcher's first connect is briefly `idle in transaction` with no snapshot (`backend_xmin` NULL). The test samples from the runner's start and sometimes catches it. It passed in the other 14 runs of this batch.
+- No production effect beyond a sub-millisecond transaction at connect.
+- **The fix, for WP-26 batch 2:** `use_native_hstore=False` on migrate's engines, so the watcher never opens a transaction; or start sampling after the first poll.
+- To the ledger with this round's findings.
+- The default layout is re-running (`b1tngat3d`).
+
+## 2026-12-06 14:53 UTC · Batch 7: round 2 approves through all three lenses, my verify passes, amendment 20; shipping
+**Review round 2** (`wf_a957e34c-3d2`, resumed as `wg6i5396y`): closure, regression and rule-production all **approve**. Each lens closed every point (A19-1 to A19-5; rule-production A19-1 and A19-2), and no blocking issue was raised, so no skeptic ran.
+
+**Closure:**
+- Its own fail-befores, and every mutation the amendment names, each on a fresh tree.
+- `systemd-analyze verify` of the three files: exit 0.
+- Nothing holding fd 8 leaves the service's control group. The sentinel's recovery canary is a `subprocess.run` in the caller's group, and its restarts go through `systemctl`.
+- 22 malformed replay answers probed. The two that still raise cannot come from `Host.replay`.
+
+**Rule-production:**
+- **Causes:** it listed every cause of a compensated canary. For each, `e91aa21`'s rollbacks are a subset of `51ec0b6`'s, and the timeout cases are identical.
+- **rmp_db:**
+  - Compensated canaries per month (health/memory): Jun 72/11, Jul 532/90, Aug 211/35, Sep 2/0.
+  - Only 31 of 851 compensated health canaries were compensated within 370 s of creation.
+  - The longest fast run is 11, and was broken code.
+  - 95.8% carry only "Child Workflow execution failed".
+- **Journal:** the maxima are 705, 1,065 and 325 s, so the margins are 2.55×, 2.54× and 5.5×.
+- **A run stopped at its limit:** it leaves its RMP task, whose slot is reaped after 6 min. The sentinel alerts at the 2 h staleness horizon, as on `51ec0b6`.
+- **Scratch outage rollback:** `rolled_back`, with "the checks still fail: CANARY FAIL: …", and no loop inside the unit.
+
+**Non-blocking points: amendment 20 and the ledger** (backups `/root/.cache/WP-09.md.bak-amend20` and `ledger.json.bak-b7r2`; the ledger diff is additions only):
+- **Two corrections to amendment 19's measurements:**
+  - 8 of the 20 cancelled canaries were cancelled by the canary's own timeout and 12 by the sentinel's remediation.
+  - The compensated canaries ran to 2026-09-05, not to early October.
+- **Carried to batch 8:**
+  - `WP09-b7-compensated-line-pin`: no test ties `COMPENSATED` to `canary.sh:164`. Raised by two lenses.
+  - `WP09-b7-round2-texts`.
+  - `WP09-b7-replay-surrogate-fail-open`.
+  - For its spec review: `WP09-b7-revert-merge-loop` (predates this batch) and `WP09-b7-long-deploy-sentinel`.
+- **For WP-26 batch 2:** `WP26-b1-watcher-connect-flake`.
+- **Not adopted:** a `CANARY_TRIES = 0` guard.
+- **Dropped:** the report's second observation (refuted).
+
+**Correction to the previous entry:** the watcher test passed in the batch's other 19 full-suite runs, not 14. With the re-run, it is 20.
+
+**My verify:** the default layout's re-run (`b1tngat3d`) gave **2298 passed, 1 skipped**, node 58/58, leftover 0, verify exit 0. Each of the five layouts now has a clean run on `e91aa21`.
+
+**Decision:** ship `e91aa21` as it is. All three lenses approve, and the non-blocking points go to batch 8, as batch 6's went to batch 7. GitHub's `main` is `51ec0b6`, and no PR is open.
+
+**Next:** the mirror commit, push, the PR, the gate, the merge and the deploy watch. After that, WP09-31's host steps and the closures.
