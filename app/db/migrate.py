@@ -373,7 +373,7 @@ def _report_drift(conn: Connection, ctx: _Context, allow: Sequence[str],
 
 def _unique_shape(definition: str) -> str:
     """A unique index's definition without its name: its table, method, key columns and predicate."""
-    return re.sub(r"^CREATE UNIQUE INDEX \S+ ON ", "CREATE UNIQUE INDEX ON ", definition)
+    return definition.partition(" ON ")[2]
 
 
 def _lacking(head: dict, live: dict) -> List[str]:
@@ -445,8 +445,8 @@ def _gate(conn: Connection, ctx: _Context) -> None:
 class _Watcher:
     """While a revision runs, a second session, read-only and in autocommit, polls for the sessions blocking the
     migration's backend and keeps the last set it saw: once a lock timeout has cancelled the statement, nothing
-    blocks it any more. Between polls it holds no transaction and no snapshot, which a CREATE INDEX CONCURRENTLY
-    would otherwise wait for."""
+    blocks it any more. Between polls it holds no transaction and no snapshot, which a concurrent index build would
+    otherwise wait for."""
 
     QUERY = text(
         "SELECT a.pid, a.application_name, a.state, a.backend_start, now() - a.xact_start AS transaction_age, "

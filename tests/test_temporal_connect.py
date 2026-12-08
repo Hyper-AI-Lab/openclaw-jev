@@ -319,6 +319,6 @@ def test_client_connect_appears_twice():
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
-            continue  # ops/migrate_task_registry_schema.py is bash
+            continue  # a file that does not parse
         found += [str(path.relative_to(REPO))] * len(_client_connects(tree))
     assert found == ["app/temporal_control.py", "ops/temporal_healthcheck.py"]
