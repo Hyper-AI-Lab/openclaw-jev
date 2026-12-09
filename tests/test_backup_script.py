@@ -1263,7 +1263,8 @@ def test_a_gateway_waiting_to_restart_is_stopped_and_started_again_and_an_inacti
 
 
 def test_a_restore_that_fails_after_its_first_database_step_starts_nothing(host):
-    """rmp-api runs create_all on rmp_db at start, and the watchdog would restart Temporal on a partial database."""
+    """rmp-api's loops write to rmp_db as soon as it starts, and the watchdog would restart Temporal on a partial
+    database."""
     _, dest, _, _ = host.run()
     result = host.restore(dest, FAKE_PGRESTORE_FAIL="temporal")
     assert result.returncode == 1
@@ -1273,7 +1274,7 @@ def test_a_restore_that_fails_after_its_first_database_step_starts_nothing(host)
     assert f"Left stopped, because a store may be half restored: {units}\n" in result.stderr
     assert f"When the stores are whole, start them with: systemctl start {units}\n" in result.stderr
     assert ("Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: "
-            "each starts rmp-api, which runs create_all on rmp_db\n") in result.stderr
+            "each starts rmp-api, whose loops write to rmp_db as soon as it starts\n") in result.stderr
 
 
 @pytest.mark.parametrize("signal, status", [("HUP", "129"), ("INT", "130"), ("TERM", "143"), ("USR1", "1")])

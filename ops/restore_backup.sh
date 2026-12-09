@@ -8,8 +8,8 @@
 # reload take too, refuses while a deploy unit is active, and stops every writer first: the RMP timers and their runs,
 # rmp-code-watch, the gateway, rmp-api, rmp-worker and Temporal. rmp-qdrant keeps running for the Qdrant restore.
 # It starts what it stopped when every part was restored, or when it ends before its first database step. When a part
-# failed, or a signal ended it after that step and before its last, it starts nothing: rmp-api runs create_all on rmp_db
-# at start, so the operator starts the units once the stores are whole.
+# failed, or a signal ended it after that step and before its last, it starts nothing: rmp-api's loops write to rmp_db
+# as soon as it starts, so the operator starts the units once the stores are whole.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -156,7 +156,7 @@ finish() {
     fi
     echo "Left stopped, because a store may be half restored: ${start[*]}" >&2
     echo "When the stores are whole, start them with: systemctl start ${start[*]}" >&2
-    echo "Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: each starts rmp-api, which runs create_all on rmp_db" >&2
+    echo "Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: each starts rmp-api, whose loops write to rmp_db as soon as it starts" >&2
     exit 1
   fi
   (( ${#start[@]} )) || exit "${rc}"
