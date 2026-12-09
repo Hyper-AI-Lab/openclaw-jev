@@ -18,12 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Tuple
 
+import psycopg2.extras
 import pytest
 from alembic import command as alembic_command
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.pool import NullPool
 
 from app.db import fingerprint, migrate
@@ -1069,6 +1070,31 @@ def test_the_watcher_holds_no_transaction_between_polls(pg_database, tmp_path, m
     assert samples and {state for state, _ in samples} <= {"idle", "active"}, samples
     assert [xmin for state, xmin in samples if state == "idle"] == [None] * len(
         [state for state, _ in samples if state == "idle"]) and ("idle", None) in samples
+
+
+def test_the_watcher_connects_without_the_hstore_probe(pg_database, monkeypatch):
+    # psycopg2's dialect probes hstore's OIDs at connect, in a transaction, before the engine sets AUTOCOMMIT: once the
+    # test above's first sample was ('idle in transaction', None). The watcher here watches no backend (pid 0).
+    real, probes, polls = psycopg2.extras.HstoreAdapter.get_oids, [], []
+
+    def get_oids(cls, conn_or_curs):
+        probes.append(conn_or_curs)
+        return real(conn_or_curs)
+
+    monkeypatch.setattr(psycopg2.extras.HstoreAdapter, "get_oids", classmethod(get_oids))
+    monkeypatch.setattr(migrate, "WATCH_POLL_SEC", 60)
+    watcher = migrate._Watcher(migrate.database_url(pg_database.url, from_env=False), 0)
+    event.listen(watcher._engine, "before_cursor_execute", lambda conn, cursor, sql, *rest: polls.append(sql))
+    try:
+        with watcher:
+            deadline = time.monotonic() + 30
+            while not polls:
+                assert time.monotonic() < deadline, "the watcher never polled"
+                time.sleep(0.02)
+    finally:
+        watcher.close()
+    assert len(polls) == 1 and "pg_blocking_pids" in polls[0], polls
+    assert probes == []
 
 
 def test_the_backup_window_and_a_running_pg_dump_mean_not_now(pg_live_shaped, tmp_path, monkeypatch):

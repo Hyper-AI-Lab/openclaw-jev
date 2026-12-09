@@ -159,7 +159,9 @@ def _engine(url: URL, *, read_only: bool, application_name: str = APPLICATION_NA
         options += " -c default_transaction_read_only=on"
     extra = {"isolation_level": "AUTOCOMMIT"} if autocommit else {}
     # hide_parameters: no error message carries a statement's values, which a data revision's can be.
-    return create_engine(url, poolclass=NullPool, hide_parameters=True,
+    # use_native_hstore off: RMP uses no hstore, and the dialect's probe of its OIDs at connect runs in a transaction
+    # before the isolation level is set, so the watcher's first connect was briefly idle in transaction.
+    return create_engine(url, poolclass=NullPool, hide_parameters=True, use_native_hstore=False,
                          connect_args={"application_name": application_name, "options": options}, **extra)
 
 
