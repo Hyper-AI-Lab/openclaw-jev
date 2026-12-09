@@ -1,5 +1,5 @@
-"""ops/backup.sh and the restore scripts end to end, against fake pg_dump, pg_restore, sudo, systemctl, restic and
-Qdrant API.
+"""ops/backup.sh and the restore scripts end to end, against fake pg_dump, pg_restore, sudo, systemctl, systemd-run,
+restic and Qdrant API.
 
 The scripts run from outside the checkout (as rmp-backup.service does, with no working directory), with their data,
 settings and OpenClaw home in the test's tmp tree, so nothing live is read. A script runs only when every tool it
@@ -298,12 +298,24 @@ if os.environ.get("FAKE_RESTIC_FAIL") == sys.argv[1]:
     sys.exit(1)
 '''
 
+FAKE_SYSTEMD_RUN = r'''#!/usr/bin/env python3
+"""systemd-run, as the restore's schema step runs the migration wrapper: each call's argv is recorded in
+${FAKE_STATE}/systemd-run.log. FAKE_MIGRATE_EXIT=<n> ends it with that status, after a line as the wrapper's own."""
+import json, os, sys, time
+with open(os.path.join(os.environ["FAKE_STATE"], "systemd-run.log"), "a") as log:
+    log.write(json.dumps({"t": time.monotonic_ns(), "argv": sys.argv[1:]}) + "\n")
+code = int(os.environ.get("FAKE_MIGRATE_EXIT") or 0)
+if code:
+    print("migrate: the gate refused: rmp_db differs from baseline.json as listed; nothing was written")
+sys.exit(code)
+'''
+
 FAKES = {"curl": FAKE_CURL, "pg_dump": FAKE_PG_DUMP, "sudo": FAKE_SUDO, "pg_restore": FAKE_PG_RESTORE,
          "systemctl": FAKE_SYSTEMCTL, "sleep": FAKE_SLEEP, "dropdb": FAKE_REFUSED, "createdb": FAKE_REFUSED,
-         "openclaw": FAKE_OPENCLAW, "restic": FAKE_RESTIC}
+         "openclaw": FAKE_OPENCLAW, "restic": FAKE_RESTIC, "systemd-run": FAKE_SYSTEMD_RUN}
 # The fakes' logs, which each call of host.run() starts without.
 LOGS = ("systemctl.log", "sudo.log", "sleep.log", "refused.log", "curl-argv.log", "pg_restore.log", "restic.log",
-        "python.log")
+        "python.log", "systemd-run.log")
 
 
 def _store(path, rows):
@@ -1216,8 +1228,9 @@ def test_restore_pg_database_refuses_a_missing_dump_and_reports_a_failed_restore
 
 
 def _in_order(host):
-    """systemctl's and sudo's calls, merged in the order they were made, as (tool, argv, record)."""
-    calls = [(record["t"], tool, record) for tool in ("systemctl", "sudo") for record in host.log(f"{tool}.log")]
+    """systemctl's, sudo's and systemd-run's calls, merged in the order they were made, as (tool, argv, record)."""
+    calls = [(record["t"], tool, record) for tool in ("systemctl", "sudo", "systemd-run")
+             for record in host.log(f"{tool}.log")]
     return [(tool, record["argv"], record) for _, tool, record in sorted(calls, key=lambda call: call[0])]
 
 
@@ -1275,6 +1288,52 @@ def test_a_restore_that_fails_after_its_first_database_step_starts_nothing(host)
     assert f"When the stores are whole, start them with: systemctl start {units}\n" in result.stderr
     assert ("Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: "
             "each starts rmp-api, whose loops write to rmp_db as soon as it starts\n") in result.stderr
+
+
+# The restore's schema step: the checkout's wrapper on rmp_db, as a transient unit with rmp's environment file.
+MIGRATE = ["--wait", "--pipe", "--collect", "--quiet", "--unit=rmp-restore-migrate", "-p", f"WorkingDirectory={REPO}",
+           "-p", f"Environment=PYTHONPATH={REPO}", "-p", "EnvironmentFile=/etc/rmp/rmp.env", sys.executable, "-m",
+           "app.db.migrate", "upgrade", "--after-restore"]
+
+
+def test_a_restore_migrates_rmp_db_before_it_starts_anything(host):
+    """No start of rmp-api brings an older dump up to date any more (WP-26 batch 2): the restore does, after rmp_db's
+    pg_restore and before its first start."""
+    _, dest, _, _ = host.run()
+    result = host.restore(dest, RMP_ENV_FILE=None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = _in_order(host)
+    [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
+    rmp_db = next(i for i, (tool, _, record) in enumerate(calls)
+                  if tool == "sudo" and record["stdin_sha256"] == _sha256(dest / "rmp_db.dump"))
+    first_start = next(i for i, (tool, argv, _) in enumerate(calls) if tool == "systemctl" and argv[0] == "start")
+    assert rmp_db < step < first_start
+    assert calls[step][1] == MIGRATE
+    assert ("Restoring the temporal_visibility database...\nBringing rmp_db to the checkout's schema...\n"
+            in result.stdout)
+
+
+def test_a_failed_schema_step_leaves_every_unit_stopped(host):
+    _, dest, _, _ = host.run()
+    result = host.restore(dest, RMP_ENV_FILE=None, FAKE_MIGRATE_EXIT="1")
+    assert result.returncode == 1
+    assert _verbs(host, "stop") == STOPS and _verbs(host, "start") == []
+    assert ("migrate: the gate refused: rmp_db differs from baseline.json as listed; nothing was written\n"
+            in result.stdout)
+    assert ("rmp_db is not at the checkout's schema: the migrate: lines above say why. Once the cause is fixed, run: "
+            + " ".join(["systemd-run", *MIGRATE]) + "\n") in result.stderr
+    assert "Restore INCOMPLETE: not restored: rmp_db schema\n" in result.stderr
+    assert f"When the stores are whole, start them with: systemctl start {' '.join(STARTS)}\n" in result.stderr
+
+
+def test_no_schema_step_when_rmp_db_was_not_restored(host):
+    _, dest, _, _ = host.run()
+    # Another database's failure does not keep the step from a restored rmp_db.
+    result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="temporal")
+    assert result.returncode == 1 and [record["argv"] for record in host.log("systemd-run.log")] == [MIGRATE]
+    result = host.restore(dest, FAKE_PGRESTORE_FAIL="rmp_db")
+    assert result.returncode == 1 and "Restore INCOMPLETE: not restored: postgres\n" in result.stderr
+    assert host.log("systemd-run.log") == [] and "Bringing rmp_db" not in result.stdout
 
 
 @pytest.mark.parametrize("signal, status", [("HUP", "129"), ("INT", "130"), ("TERM", "143"), ("USR1", "1")])

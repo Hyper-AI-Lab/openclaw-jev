@@ -1202,6 +1202,53 @@ def test_a_data_revision_needs_a_backup_newer_than_six_hours(pg_server, pg_datab
         assert _version(other.url) == ["0002_data"]
 
 
+def test_after_restore_skips_the_window_and_the_backup_guard_only(pg_server, pg_database, pg_live_shaped, tmp_path,
+                                                                   monkeypatch):
+    """upgrade --after-restore, which ops/restore_backup.sh runs on the backup it verified while the backups are
+    stopped (WP26-28): the backup window, the backup guard and the data revisions' 6 h rule do not hold; the pg_dump
+    check, the gate and the refusal of an empty database do."""
+    location = _tree(tmp_path, "tree", {"0002_data.py": DATA_REVISION})
+    seven = make_backup(tmp_path / "seven", age_h=7)
+    assert _upgrade(pg_database.url, allow_empty=True) == 0
+    assert _upgrade(pg_database.url, script_location=location, backup_root=seven.parent) == 75
+    lines = []
+    assert _upgrade(pg_database.url, lines, script_location=location, backup_root=seven.parent,
+                    after_restore=True) == 0, "\n".join(lines)
+    assert _version(pg_database.url) == ["0002_data"]
+    # A pre-stamp dump with no backup, through the restore's command line: refused at noon and inside the window
+    # without the flag, stamped after the gate with it.
+    no_backup = tmp_path / "no-backups"
+    no_backup.mkdir()
+    monkeypatch.setenv("RMP_BACKUP_ROOT", str(no_backup))
+    assert migrate.main(["upgrade", "--url", pg_live_shaped.url]) == 1
+    monkeypatch.setattr(migrate, "_utcnow", lambda: IN_THE_WINDOW)
+    assert migrate.main(["upgrade", "--url", pg_live_shaped.url]) == 75
+    assert _version(pg_live_shaped.url) is None
+    assert migrate.main(["upgrade", "--url", pg_live_shaped.url, "--after-restore"]) == 0
+    assert _version(pg_live_shaped.url) == [HEAD]
+    with pg_server.database(live_shaped=True) as other:
+        dump = create_engine(other.url, poolclass=NullPool, connect_args={"application_name": "pg_dump"}).connect()
+        try:
+            pid = dump.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            dump.commit()
+            lines = []
+            assert _upgrade(other.url, lines, after_restore=True) == 75
+        finally:
+            dump.close()
+        assert _result(lines)["error"] == f"not now: pg_dump is reading this database (pid {pid})"
+        _execute(other.url, "ALTER TABLE tasks ADD COLUMN wp26_extra integer")
+        lines = []
+        assert _upgrade(other.url, lines, after_restore=True) == 3
+        assert "migrate: gate: + column tasks.wp26_extra: integer" in lines
+        assert _version(other.url) is None
+    with pg_server.database() as empty:
+        lines = []
+        assert _upgrade(empty.url, lines, after_restore=True) == 1
+        assert _result(lines)["error"] == ("rmp_db has no tables: an incomplete restore or a wrong URL; a new database "
+                                           "is built with --allow-empty")
+        assert _version(empty.url) is None
+
+
 def test_kind_of_reads_exactly_one_kind_line():
     assert kind_of('"""A revision."""\nKIND = "data"\n') == "data"
     assert kind_of('KIND = "schema"') == "schema"
