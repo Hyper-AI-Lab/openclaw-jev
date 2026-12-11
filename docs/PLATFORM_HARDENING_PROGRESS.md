@@ -5355,3 +5355,355 @@ These go to the ledger with the batch's closures.
 **Decision:** ship `e91aa21` as it is. All three lenses approve, and the non-blocking points go to batch 8, as batch 6's went to batch 7. GitHub's `main` is `51ec0b6`, and no PR is open.
 
 **Next:** the mirror commit, push, the PR, the gate, the merge and the deploy watch. After that, WP09-31's host steps and the closures.
+
+## 2026-12-06 15:02 UTC · WP-09 batch 7 merged (PR #57); its deploy is being watched
+**Mirror:** `docs/PLATFORM_HARDENING_PROGRESS.md` matched the first 359,068 bytes of this log, so I appended the rest, 285 lines, additions only. That is commit `9014d02`, on `e91aa21`.
+
+**PR:** [#57](https://github.com/Hyper-AI-Lab/openclaw-jev/pull/57), body `/root/.cache/pr-wp09-b7.md`, with no attribution. The app's PR status tool timed out twice, so I checked CI myself with `aura-github gh pr checks 57 --watch`, as Kirill asked.
+
+**CI:** `test` passed in 6 min 4 s.
+
+**Gate** (`wp09-b7/ship/gate.sh`, one shot): passed.
+- `mergeStateStatus` CLEAN;
+- the PR head equals the local head `9014d02`;
+- the latest `test` run by `started_at` succeeded;
+- GitHub's `main` is `51ec0b6`;
+- PR 57 is the only open PR.
+
+**Merge:** squashed as `892afd6` at 15:02:05Z, subject "WP-09 batch 7: canaries isolated by caller and one host lock, bounded canary units, and batch 6's follow-ups (#57)", with no attribution.
+
+**Deploy watch:** background `b3wn9f4fp`, on `/srv/aura-code/runs/main`. This deploy runs `51ec0b6`'s code, which should give:
+- `deployed`;
+- rmp-api and rmp-worker restarted;
+- the three unit files named, not installed;
+- the canary run as the timer caller.
+
+**Before the install** (read-only): 8 RMP timers show a next run. The three services show no `ExecCondition` and `TimeoutStartUSec=infinity`.
+
+## 2026-12-06 15:19 UTC · WP-09 batch 7 deployed and its unit files installed; the approved plan restored; the WP-15/WP-20 spec run resumed
+**Deploy:** `892afd6` (launch 1) `deployed` at 15:10:55Z.
+- Queued at 15:09:48Z. It held the code-reload lock.
+- Replay: "replayed 0, failed 0, not registered 0" on both trees.
+- It stopped and started only rmp-api and rmp-worker, and the canary passed.
+- `units` names the three files, not installed, and `new_failing` is `[]`.
+- No errors from rmp-api or rmp-worker since.
+- The 15:07Z hourly canary had finished (`CANARY OK`, 15:07:37Z) before the launch.
+- **Rollback:** the install's `rollback:` line below, then a revert of `892afd6` (§0, with `progress-log-rewrite` and a merge commit).
+
+**WP09-31 host step** (`ops/install_units.py`, ARCHITECTURE's `systemd-run` command; logs in `wp09-b7/ship/`):
+1. **Dry run:** `head: 892afd61…`, then exactly three `changed:` lines (`rmp-canary-sentinel`, `rmp-canary`, `rmp-memory-canary`), each naming `892afd6` (#57).
+2. **Review:** each `diff -u` adds exactly `ExecCondition=/usr/bin/flock -n /run/rmp-code-reload.lock /bin/true` and `TimeoutStartSec=30min` (`45min` for the memory canary). These trace to reviewed PR #57.
+3. **Timer check before:** 8 `next:`. The three services were inactive, and no deploy unit was running.
+4. **`--apply --head 892afd61f5ce7382701ed80f3c6695f6f8c920f2`** at 15:11:43Z installed the three files, with no restart and no `start:` line.
+   - Backup: `/var/backups/rmp-units/20261206T151143Z`.
+   - **Rollback:** `cp -a /var/backups/rmp-units/20261206T151143Z/. /etc/systemd/system/ && systemctl daemon-reload`.
+5. **Timer check after:** 8 `next:`.
+   - `systemctl show`: `ExecCondition` names `/usr/bin/flock -n /run/rmp-code-reload.lock /bin/true` on all three.
+   - `TimeoutStartUSec` is 30min, 45min and 30min. `KillMode=control-group`, `NeedDaemonReload=no`.
+   - The dry run now prints `nothing to install`.
+6. **Readiness** (one probe, with the key from the unit environment and never printed): 51 checks; `host_file_drift` pass, `systemd_services` pass. The only warnings are the known `offsite_backup` and `telemetry`.
+7. **Pending:** the next hourly `CANARY OK` under the new units (16:07Z). Watched in background `b81gxeexf`, together with the 15:20Z sentinel and the 15:37Z memory canary.
+
+**Bookkeeping done now:**
+- `ordering.md` rule 45 notes that its WP-09 condition is met (backup `/root/.cache/ordering.md.bak-b7`).
+- `specs/WP-26.md` §11 gains two notes (backup `WP-26.md.bak-flake`):
+  - batch 4's precondition is met;
+  - the watcher-test flake is fixed in batch 2 by `use_native_hstore=False` in `_engine`, with a test that `HstoreAdapter.get_oids` is never called on the watcher's connect.
+- **Pending after the canary:** the ledger closures (`concurrency-idempotency-01`, `TRI-023`, the six `WP09-b6-*`), the R-115/R-122/R-128/R-134 notes and `wp_states["WP-09"]`.
+
+**The approved plan was missing from the host.**
+- `/root/.claude-team/plans/` no longer existed, so the research agents could not read the plan's rows, and two briefs say so. Most likely cause: Claude Code's periodic cleanup on 2026-11-30, given `.last-cleanup` and the plan's last write on 2026-10-08.
+- **Restored from this session's transcript:** the ExitPlanMode result of 2026-10-08T13:57:29Z ("User has approved your plan", toolUseResult `plan`), 24,775 characters. It is identical to the plan proposed, and the transcript shows no write to the file after the approval.
+- **Written to:**
+  - the original path;
+  - a durable copy, `approved-plan.md` in this directory (sha256 `d4283e50…`, both identical).
+- `decisions.md` line 3 names the copy (backup `/root/.cache/decisions.md.bak-plancopy`).
+
+**The WP-15/WP-20 spec run, resumed as a new workflow** (`wp-spec-pair-2`, run `wf_a85957ba-301`, on main `892afd6`; `/root/work/spec-ro` moved to `892afd6`):
+- **Reused** from `wf_be271312-3ab`'s journal: the three finished research briefs.
+- **WP-15:** its spec file was complete but never returned. A reconcile agent checks it against the writer's requirements, re-verifies every citation on `892afd6`, and reconciles it with the plan's WP-15 row, now readable.
+- **WP-20:** its missing untrusted-content and telemetry brief is researched again, then the spec is written.
+- **Both:** three critique lenses (coverage, safety, technical) for up to three rounds, with revisions.
+- **To get `892afd6` into `/root/work/wp-01`:** fetched read-only from the live checkout, after checking that GitHub's `main` is `892afd6`. `origin/main` is set to it, and the squash's tree equals `9014d02`'s.
+
+## 2026-12-08 03:01 UTC · WP-09 batch 7's host step met; its ledger closures; WP-09's delivered gaps struck in the conformance table
+**Host step met.** The canaries ran under the installed units (watch `b81gxeexf`, then the journal up to now), all after the 2026-12-06 15:11:43Z install:
+- the 15:20Z and 15:50Z sentinel runs ended `Deactivated successfully`;
+- the 15:37Z memory canary: `CANARY OK (status=completed, memory_ok=1, prompt_ok=1)`;
+- the 16:07Z hourly canary: `CANARY OK`, the first under the new `rmp-canary.service`.
+- Up to 2026-12-08 02:07Z:
+  - 35 of 35 hourly runs `CANARY OK`, and 6 of 6 memory runs `CANARY OK`;
+  - all 71 sentinel runs ended successfully;
+  - no `ExecCondition` skip (no deploy held the code-reload lock), no unit failure and no timeout.
+- rmp-api and rmp-worker since the deploy: 0 import errors, 0 nondeterminism, 0 error-priority journal lines.
+- Production's `alembic_version` is still `0001_baseline` (read-only).
+
+**Ledger** (backup `/root/.cache/ledger.json.bak-b7close`), per spec §7 "after batch 7":
+- **Closed:** `concurrency-idempotency-01` (high; the spec's CI-01) and `TRI-023`, with the deploy's facts.
+  - `concurrency-idempotency-01`'s note records amendment 20's residual: a head whose tasks all raise deploys `skipped` when any one of its five tries ends otherwise.
+- **Closed:** the six `WP09-b6-*` follow-ups. Each `closed_by` names its fix; the existing notes are kept.
+- **Progress notes:**
+
+  | Item | Note |
+  |---|---|
+  | R-115 | "WP-09 part delivered" (items 05, 08, 12, 13, 23, 30) |
+  | R-116 | WP09-14, batch 3 |
+  | R-122 | as R-115 |
+  | R-128 | items 26-28, 30, 31; the quoted error body and the 3-hour page stay WP-37's |
+  | R-134 | WP09-31 delivered; WP09-32 is batch 8's |
+
+  The requirements stay open until Phase 6 re-verifies them, as for every earlier WP.
+- **`wp_states["WP-09"]`:** batches 1-7 deployed; batch 7's host step met; batch 7's code is exercised by the next programme PR's deploy; batch 8 waits for WP-03's `canary_sentinel.py` edit.
+- **Counts:** open 519 → 511; closed 61 → 69.
+
+**`phaseA/VISION_CONFORMANCE.md`** (backup `/root/.cache/VISION_CONFORMANCE.md.bak-b7`). WP-09's delivered gaps are struck (`~~…~~`), each with a note naming its items:
+- R-115: five gaps. WP-02's "mirrors sync deltas only" is not struck, because WP-02's spec has no such rule; Phase 6 re-verifies it.
+- R-116: the single-shot note.
+- R-122: "R-115's defects".
+- R-128: per-caller status.
+
+R-134's sentinel gap stays until batch 8. `docs/VISION_CONFORMANCE.md` gets the same strikes at the repo's next docs change (spec §7).
+
+**Next:**
+- WP-26 batch 2, from the brief `/root/.cache/wp-batch-manual/wp26-b2/implement.txt`. GitHub's `main` is `892afd6`, with no open PR, and `/root/work/wp-26` is clean at `892afd6`.
+- The WP-15/WP-20 spec run (`wf_a85957ba-301`) is resumed. Its three agents stopped on the usage limit on 2026-12-06 and produced nothing.
+
+## 2026-12-08 03:25 UTC · Conformance-table bookkeeping caught up for WP-04 and WP-12
+Reading WP-09's §7, I found two earlier specs' §7 instructions that were never carried out in `phaseA/VISION_CONFORMANCE.md` (backup `/root/.cache/VISION_CONFORMANCE.md.bak-wp04-12`):
+- **WP-04:** "the twelve rows' WP-04 gaps are struck as each batch closes them." Batches 1-4 deployed in October, and nothing was struck. Each fix below was checked at `892afd6` (read-only) before its strike.
+  - **Struck:**
+    - R-04: the missing transition table (WP04-12).
+    - R-20: the empty compensation test (WP04-17).
+    - R-22: `/cancel`'s missing terminal guard (WP04-15). Its "terminates at once" stays for batch 7.
+    - R-103: preemption that only rewrote the row (WP04-22; the sentinel now calls `app.temporal_control.cancel_task`).
+    - R-123: the interceptor on every client (WP04-21).
+    - R-128: `cancel_task_sync` (WP04-22), and WP04-06 is added to the per-caller note.
+  - **Noted, not struck:**
+    - R-04's writer list: guarded now, but the events are batch 5's.
+    - R-125's writer part: the events are batch 5's.
+  - R-01 and R-05 name no WP-04 gap in their text, so nothing is struck there.
+- **WP-12:** "R-132's 'Open' list loses everything but K-7's accepted exception." In October I logged this as still to do for the repo copy only, but the programme copy was never trimmed either.
+  - Now four gaps are struck: readiness checked only directory mtime; the unit had no `OnFailure` or `TimeoutStartSec`; there was no restic step; no Temporal restore drill had run. `ops/systemd/rmp-backup.service` at `892afd6` has `OnFailure=` and `TimeoutStartSec=1h`.
+  - Still open: only K-7's switched-off off-host copy.
+
+The repo copy `docs/VISION_CONFORMANCE.md` has none of these strikes; its last change was WP-12's R-148 repoint. A new ledger item, `PRG-docs-conformance-strikes` (low, home WP-30), tracks the copy, which the next programme PR that changes docs carries.
+
+## 2026-12-09 06:45 UTC · The usage limit stopped both runs on 2026-12-08; both resumed
+**What stopped:** the 5-hour limit, about 03:20Z on 2026-12-08, stopped both runs.
+- **The WP-26 batch 2 implementer** had made two commits on `aura/wp-26-2-no-ddl-at-start`:
+  - `1f4fc2a` (WP26-09, the lifespan runs no DDL);
+  - `88f534b` (WP26-10, the hand-run script retired, with the DDL grep test).
+
+  Its tree is clean. I read both diffs.
+  - One change the spec does not name: `app/db/migrate.py`'s `_unique_shape` now uses `definition.partition(" ON ")[2]` instead of a regex. Together with a docstring rewording in `_Watcher`, this is apparently there to pass WP26-10's DDL grep. The resumed implementer must report it as a deviation, with the equivalence argument and its test, and the review judges it.
+- **The WP-15/WP-20 spec run** (`wf_a85957ba-301`): all three agents stopped and returned nothing.
+  - The WP-15 reconcile agent had already made four edits to `specs/WP-15.md`: the Status paragraph, one line anchor, §7's step-9 restart wording and an `aura-coder-token.socket` note. The file grew from 108,975 to 110,568 bytes.
+  - **Kept for the record:**
+    - the file as it is now: `/root/.cache/WP-15.md.bak-partial-1208`;
+    - the writer's 2026-12-02 version, rebuilt by undoing the four edits from the agent's transcript (exactly 108,975 bytes): `/root/.cache/WP-15.md.orig-1202`.
+  - The research brief and `WP-20.md` were never written.
+
+**Resumed at 06:40Z.** The 5-hour window is 5% used and resets at 11:30Z; the weekly window is 51% used and resets 2026-12-10 21:00Z.
+- **The implementer:** resumed in its own context (SendMessage), with the state above and the deviation point. Still to do:
+  - WP26-11, -12, -13 and -28;
+  - the watcher-flake fix;
+  - five harness runs;
+  - the scratch deploy under `892afd6`;
+  - the report.
+- **The spec run:** resumed with today's date, as run `wf_a85957ba-301` (task `wsr07z0ye`). The reconcile prompt now names the four earlier edits and the rebuilt original, so they are checked like the rest and listed among the changes.
+
+## 2026-12-10 13:20 UTC · The 5-hour limit stopped both runs again (2026-12-09 ~07:10Z); resumed in a fresh window
+**What stopped:** both runs, about 30 minutes after the 06:40Z resume. Since then, the weekly window rose from 51% to 67%; it resets 2026-12-10 21:00Z. The 5-hour window is at 0% now.
+- **The WP-26 batch 2 implementer** finished every item before it stopped. Seven commits on `892afd6`, tree clean:
+  - `1f4fc2a` WP26-09;
+  - `88f534b` WP26-10;
+  - `eae7df7` WP26-11;
+  - `abfff2b` WP26-12;
+  - `dd39f75` WP26-13;
+  - `bf53329` WP26-28, the restore's schema step through `systemd-run … upgrade --after-restore`, whose failure adds `rmp_db schema` to `FAILED`;
+  - `d8d6135` the watcher-flake fix: `use_native_hstore=False` in `_engine`, with its test.
+
+  I read the two newest diffs; they are sound. Still to do: the five harness runs, the scratch deploy under `892afd6`, and the report.
+- **The spec run:**
+  - WP-15's reconcile finished (20 items, 4 batches, one open question). Its "changes" list corrects my 06:45Z entry: the first attempt made seven changes in six diff hunks, not four. It re-checked each one.
+  - Every critic, every revision, WP-20's research and WP-20's spec stopped on the limit.
+
+**Resumed at 13:15Z:**
+- **The implementer:** in its own context, with the remaining steps.
+- **The spec run:** run `wf_a85957ba-301` (task `wlal0mvkc`). The reconcile is served from cache, and the critics and WP-20 run again. Its args are unchanged, including `today` 2026-12-09, so the cached reconcile stays valid; the WP-20 brief and critiques therefore carry 2026-12-09 although they run on 12-10.
+- **Fix to the run's script** (backup `/root/.cache/wp-spec-pair-2-script.bak-1210`). The limit exposed two flaws:
+  - a failed research brief let WP-20's spec be written without it;
+  - critics that returned nothing led into empty revisions and further rounds.
+
+  Now a failed brief ends that WP's pipeline, and a critique round or revision that returns nothing stops the loop with a `stopped` marker. In both cases a resume reruns exactly that step.
+
+**WP-15's open question** (for Kirill once its critique is done) is how the subscription token reaches coding runs (D-1). The recommendation is route B: a root-only socket passed as descriptor 3 through `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, which Claude Code 2.1.288 supports, though it is undocumented. Batches 1 and 2 go ahead either way.
+
+## 2026-12-10 22:30 UTC · WP-26 batch 2 implemented; review round 1 and the programme's verify started
+**Limits:** the 5-hour limit stopped both runs again, at about 14:40Z.
+- The spec run's WP-15 coverage critic of round 1 finished. The safety and technical critics and WP-20's research did not.
+- The new stops worked as intended: WP-15 stopped at round 1 with a `stopped` marker, and WP-20 ended at its failed brief without writing a spec.
+- The weekly window reset at 21:00Z. At 22:08Z the weekly window was 1% used and the 5-hour window 5% (it resets 2026-12-11 03:00Z).
+
+**The implementer's five harness runs** finished before it stopped (head `d8d6135`, lock venv `873e490e…`), 13:11-14:39Z. Each run gave:
+- 2313 passed and 1 skipped (the opt-in Qdrant test);
+- node 58/58;
+- leftover count 0;
+- a clean placeholder grep;
+- no ignored new files;
+- `verify: exit 0`.
+
+The layouts were default, coding-job, direct, live, then default on production's venv. That is 15 more tests than batch 7's 2298.
+
+**The report:** the implementer had drafted sections 1-4 (commits, the fail-before method, items, ten deviations), 6 (the scratch deploy under `892afd6`) and 8 (the PR body).
+- I assembled `/root/.cache/wp-batch-manual/wp26-b2/impl-report.txt` from those drafts, rather than resuming the agent and re-reading its 250k-token context.
+- I wrote section 5 (the five summaries) and section 7 (leftovers) from `evidence/final/`, and filled section 8's harness line. No claim is added, and the report's last paragraph says so.
+- **The scratch deploy** (evidence `evidence-deploy/`, 2026-12-09 07:04Z): `892afd6`'s deploy unit deployed `d8d6135` as `deployed`.
+  - It restarted only rmp-api and rmp-worker.
+  - The canary ran as caller `deploy` under the host canary lock, with key `canary:deploy:<minute>`.
+  - Both replay lines logged 0/0/0, and there was no venv, pin, host-file, OpenClaw, mirror or unit change.
+
+**Review round 1:** workflow `wp26-b2-review`, run `wf_7caa6ad4-278`, task `wphwuf9s2`.
+- Four lenses: correctness, adversarial closure, deploy/start/restore safety, and the Postgres tests' isolation with the flake (20 repeats).
+- Two skeptics per blocking issue.
+- The briefs `review-{correctness,closure}-r1.txt` were written 2026-12-09.
+- The workflow tool runs at most two agents at once on this 4-CPU host.
+
+**The programme's verify:** five layouts, one at a time, on the frozen snapshot `/root/.cache/wp26-b2-src-d8d6135` (a `--no-hardlinks` clone with `origin/main` set to `892afd6`). Script `wp26-b2/ship/my-verify.sh`, background `bakte5kd1`.
+
+**The spec run** resumes after the review, to keep in-flight agents within one 5-hour window.
+
+## 2026-12-11 05:25 UTC · WP-26 batch 2 review round 1: four lenses approve, no blocking issue; fix round 1 for twelve non-blocking points
+**The programme's verify** on the frozen snapshot of `d8d6135`, 22:10-23:38Z, five layouts in turn. Each gave:
+- 2313 passed and 1 skipped;
+- node 58/58;
+- leftover count 0;
+- a clean placeholder grep;
+- no ignored new files;
+- `verify: exit 0`.
+
+This matches the implementer's runs. Logs: `wp26-b2/ship/v-*.log`.
+
+**Review round 1** (`wf_7caa6ad4-278`). The 5-hour limit stopped the Postgres-isolation lens on its first pass, so it was resumed at 04:55Z. The other three lenses came from cache.
+
+| Lens | Verdict | Highlights |
+|---|---|---|
+| Correctness | approve | Consumers checked: crons, units, Aura's workspace instructions, Makefile, CI. Production is stamped `0001_baseline`; the 52 `_MIGRATIONS` statements were all no-ops on live. Deviations 1-10 judged justified. |
+| Closure | approve | Fail-befores reproduced. Mutations M1-M5 on the schema step and `--after-restore` are all caught. |
+| Deploy/start/restore safety | approve | It reran the implementer's scratch deploy: `deployed`, rmp-api and rmp-worker only, deploy-caller canary under the host lock. |
+| Postgres isolation | approve | All 511 test connections went to the fixture socket, with nothing left behind. Production `TimeZone` is Europe/Berlin. The sampling test passed 60 of 60 runs on the head and 18 of 20 on `892afd6`'s `_engine`. |
+
+**No blocking issue.** The 12 non-blocking points come down to 10 once duplicates are merged. They are made binding as `specs/WP-26.md` §11 "2026-12-11: Batch 2, round 1" (backup `/root/.cache/WP-26.md.bak-b2r1`):
+1. A signal during the schema step stops `rmp-restore-migrate`. systemd-run 255 only starts the unit, so today the unit keeps running.
+2. The failure message points to `journalctl -u rmp-restore-migrate` when the wrapper printed nothing.
+3. A failed rmp_db part prints the schema step's command, and the runbook says to run it before starting the units.
+4. Tests for the step's `-s rmp_db.dump` and `-f app/db/migrate.py` conditions.
+5. Tests that `--after-restore` keeps the advisory lock (exit 75) and the ahead rule (exit 1).
+6. A test that pins `_unique_shape` on a quoted twin with a space.
+7. The DDL test reads bytes and also refuses `create_all(` and `drop_all(`.
+8. The start test covers the whole of `server.py`, and every binding form in `database.py`.
+9. `env.py`'s comments name `892afd6` as where their line numbers are true.
+10. The sampling test disregards rows with state NULL, a backend still starting. This changes the 2026-12-06 note's "assertion unchanged". The review measured a residual flake of under 1% per run: 40 such rows in 300 real connects. The test still fails on the real cause, `idle in transaction`.
+
+**Fix round 1:** the implementer was started 05:22Z from brief `wp26-b2/fix1.txt`, which writes `fix1-report.txt`. It adds new commits on `d8d6135` with fail-befores and five harness runs. Round 2 (closure of points 1-10 and a regression lens) follows.
+
+**Usage:** the 5-hour window is 26% used and resets 09:50Z; the weekly window is 22%. One window holds about 1.5M agent tokens. The WP-15/WP-20 spec run needs more than this window has left after the fix round, so it starts at the next window, which avoids losing agents mid-run again.
+
+## 2026-12-11 10:20 UTC · WP-26 batch 2 fix round 1 done (ten commits, head `9c9372d`); round-2 review and the programme's verify started
+**Fix round 1** (agent `a3a1d250be2313abb`, brief `wp26-b2/fix1.txt`, report `wp26-b2/fix1-report.txt`, evidence `fix1-evidence/`, probe scripts `fix1-scratch/`). It added ten commits on `d8d6135`, one per point of §11 "2026-12-11: Batch 2, round 1", and left the seven batch commits untouched. The round's diff touches `ops/restore_backup.sh`, `docs/runbooks/backup-restore.md`, one comment in `app/db/migrations/env.py`, and four test files. Rule 44 holds: no revision, no change to `models.py`, nothing under `app/workflows`.
+
+| Commit | Point |
+|---|---|
+| `558ac18` | 1. A signal during the schema step stops `rmp-restore-migrate`, adds `rmp_db schema` to the parts not restored and prints the rerun command |
+| `3f95411` | 2. The failure message points to `journalctl -u rmp-restore-migrate`; runbook step 6 says the same |
+| `7095519` | 3. A failed `postgres` part prints the step's command; the runbook's failed-part paragraph says to run it |
+| `fd8a14f` | 4. Cases for a backup without `rmp_db.dump` and a checkout without `app/db/migrate.py` |
+| `3469790` | 5. `--after-restore` keeps the advisory lock (exit 75) and the ahead rule (exit 1) |
+| `f9a0823` | 6. `_unique_shape` pinned: a `"twin with space"` unique index counts, a non-unique one does not |
+| `c2eceda` | 7. The DDL test reads bytes and refuses `create_all` and `drop_all` |
+| `7da4bbe` | 8. The start test checks all of `server.py`, and every binding form in `database.py` |
+| `2a8e692` | 9. `env.py`'s comment names `892afd6`'s line numbers |
+| `9c9372d` | 10. The sampling test disregards state-NULL rows |
+
+**Fail-befores** (`fix1-evidence/fail-before-all.txt`): with the round's non-test files taken from `d8d6135`, the three tests for points 1-3 fail and the other six pass. Those six have mutations or probes instead:
+- M4a and M4b (each condition removed);
+- G9 and G10 (lock and ahead rule skipped under `--after-restore`);
+- M6 (the old regex);
+- the non-UTF-8 and `create_all` probes;
+- the review's seven start-test variants;
+- the held hstore probe, plus fed `(None, None)` rows.
+
+Every probe fails as the point expects. The sampling test passed 20 of 20 in one harness run.
+
+**One deviation (point 7):** the test refuses the words `create_all` and `drop_all`, not only the calls. The removed `init_db` ran `conn.run_sync(Base.metadata.create_all)`, which `create_all(` does not match. Today the words get 0 hits under `app/` and `ops/`. I accept it: it is stricter, in the point's direction.
+
+**Recorded, nothing changed:** a `kill <pid>` of the restore's bash alone does not reach systemd-run, so the step runs to its end before the trap. `finish` then still reports `rmp_db schema` as not restored and starts nothing. That is the safe side.
+
+**Its five harness runs** on `9c9372d`, 05:53-07:25Z (lock venv `873e490e…`; default, coding-job, direct, live, then default on production's venv). Each gave 2315 passed and 1 skipped (2313 plus the round's two new tests), node 58/58, leftover 0, a clean placeholder grep, no ignored new files, and `verify: exit 0`.
+
+**My read of the diff:** nothing suspicious.
+- `finish` runs `set +e` before the new `systemctl stop`, so a stop of an already-collected unit cannot end it.
+- `PY` is set before the `MIGRATE` array that now sits at the top.
+- `PART` is declared before anything can add to `FAILED`, so `set -u` cannot trip on the new lookup.
+- No test was weakened beyond point 10's §11-sanctioned change. `RMP_ENV_FILE=None` in the rmp_db-failure case makes the printed command the production one the assertion compares.
+
+**Next:**
+- **The programme's verify:** five layouts in turn on the frozen snapshot `/root/.cache/wp26-b2-src-9c9372d` (a `--no-hardlinks` clone, detached at `9c9372d`, with `origin/main` set to `892afd6`). Script `wp26-b2/ship-9c9372d/my-verify.sh`, background `bzjvt9pe7`, started 09:58Z.
+- **Review round 2:** workflow `wp26-b2-review-r2`, run `wf_e58ebcc4-824`, task `w9tk8czov`. Two lenses: adversarial closure of points 1-10, and regression with restore safety. The regression lens may probe systemd 255's real behaviour on SIGINT and SIGHUP with one throwaway `sleep` unit. Two skeptics per blocking issue.
+
+**Usage:** at 09:51Z the 5-hour window was 2% used (it resets 14:50Z); the weekly window was 34% (it resets 2026-12-17 21:00Z). The WP-15/WP-20 spec run (`wf_a85957ba-301`) resumes once round 2 is in, sized to what the window has left.
+
+## 2026-12-11 10:35 UTC · WP-26 batch 2 review round 2: both lenses approve `9c9372d`, no blocking issue; fix round 2 for four non-blocking points
+**Correction to the entry above:** it was written at 09:56Z, not 10:20Z, and the programme's verify started at 09:54:07Z, not 09:58Z.
+
+**Review round 2** (workflow `wp26-b2-review-r2`, run `wf_e58ebcc4-824`, task `w9tk8czov`): 2 agents, about 554k tokens, 37 min.
+- **Closure: approve.** Every one of round 1's points 1-10 is closed.
+  - It independently reproduced the fail-befores of points 1, 2, 3, 6, 7 and 8, and the mutations of points 4 (M4a, M4b) and 5 (G9, G10).
+  - Point 1 held under SIGINT, SIGHUP and SIGTERM to the process group, and under a signal before, at, and after the call and its clear (12 cases, all exit 1 with 0 starts).
+  - Point 8's seven variants were caught, plus `on_startup.append(init_db)` and every binding form.
+  - Point 10's probe (held hstore transaction) fails the test. Fed state-NULL rows are disregarded. An all-NULL sample fails `assert started`. 20 of 20 passed.
+  - It judged the point-7 deviation right.
+- **Regression: approve.**
+  - The restore script reads correctly as a whole: `set -u`, defaults, the `%q` rerun with paths containing spaces, `PART` before every `FAILED+=`, and the Temporal-only and Qdrant-only paths.
+  - The runbook matches the script line by line.
+  - No test was weakened.
+  - The changed files pass under coding-job (165 passed) and direct (165 passed).
+  - **Host probe** (systemd 255.4-1ubuntu8.18, a throwaway `sleep` unit per signal, all cleaned up): systemd-run in `--wait --pipe` mode has SigCgt 0. SIGINT and SIGHUP kill it while the unit stays active/running. `systemctl stop` then unloads the unit (`--collect`). This confirms the premise of round 1's point 1 and runbook step 6.
+
+**Four non-blocking points**, made binding as `specs/WP-26.md` §11 "2026-12-11: Batch 2, round 2" (backup `/root/.cache/WP-26.md.bak-b2r2`):
+1. A second Ctrl-C or a TERM during `finish`'s stop of the step cuts the report (rerun command, `not restored`, start command). The rule: `trap '' INT TERM` in that branch, which always ends in `exit 1` and starts nothing.
+2. A case for an empty `rmp_db.dump` (pins `-s` against `-f`).
+3. The words pattern loses its leading `\b`, so it contains the spec's `create_all(` and `drop_all(`. `NOT_DDL` then exempts `ops/openclaw_preflight.py` from the SQL patterns only.
+4. The postgres part's rerun line prints only when the checkout has `app/db/migrate.py`.
+
+**Fix round 2:** implementer started from brief `wp26-b2/fix2.txt`. It writes `fix2-report.txt`, with evidence and probes in `fix2-evidence/` and `fix2-scratch/`. It runs one full default run; the programme runs the five layouts on a frozen snapshot of its final head.
+- Round 3 is one closure-and-regression agent for the four points.
+- The programme's verify of `9c9372d` (`bzjvt9pe7`) keeps running as the record of the round-2 head. The final head gets its own five runs.
+
+## 2026-12-11 11:49 UTC · WP-26 batch 2: fix round 2 (`ad5375a`), review round 3 approves, one test assertion added (`95c3260`); ship prepared
+**The programme's verify of `9c9372d`** (the round-2 head, `bzjvt9pe7`, 09:54-11:22Z, five layouts in turn, logs `wp26-b2/ship-9c9372d/v-*.log`). Each gave 2315 passed and 1 skipped, node 58/58, leftover 0, a clean placeholder grep and `verify: exit 0`, matching fix round 1's runs.
+
+**Fix round 2** (brief `wp26-b2/fix2.txt`, report `fix2-report.txt`, about 293k tokens, 48 min). Four commits on `9c9372d`, one per point of §11 "2026-12-11: Batch 2, round 2", with no deviation:
+- `d8829a0` (point 1): `trap '' INT TERM` in `finish`'s interrupted-step branch, before the stop. The new test `test_a_second_signal_cannot_cut_the_report_of_a_stopped_schema_step` (INT and TERM) fails on `9c9372d` with exit 130 and 143 and nothing reported. The fake `systemctl` gets an opt-in `FAKE_STOP_HOLD`.
+- `71735c7` (point 2): the empty-`rmp_db.dump` case, which fails with `-s` changed to `-f`.
+- `bfa992f` (point 3): `METADATA_DDL = (create|drop)_all\b` is split from the SQL patterns, and `NOT_DDL` exempts the preflight from the SQL patterns only.
+- `ad5375a` (point 4): the postgres rerun line only with `app/db/migrate.py`.
+
+Its full default run on `ad5375a`: 2317 passed, 1 skipped, node 58/58, leftover 0, `verify: exit 0`.
+
+**My read of the diff:** correct and minimal. The ignore applies only in a branch that always ends in `exit 1` and starts nothing, and the DDL split keeps every earlier refusal.
+
+**Review round 3** (workflow `wp26-b2-review-r3`, run `wf_5d65ff07-6c0`, task `w5uemcscg`): one closure-and-regression agent, about 199k tokens, 23 min. **Approve, no blocking issue**; points 1-4 closed.
+- It independently reproduced every fail-before and mutation: the trap after the stop, INT only and TERM only (each fails the other case), `-s` to `-f`, and the `-f migrate.py` check removed.
+- strace shows the real systemctl 255 keeps an inherited SIG_IGN: its only `rt_sigaction` is SIGBUS, and the v255 source agrees.
+- `METADATA_DDL` is a superset of the spec's `create_all(` and `drop_all(` over 360 constructed strings, and today's tree gives 0 hits.
+- The two changed test files pass whole under direct (83 passed).
+
+**Its one non-blocking point:** the new test did not check that the held stop ran to its end, so a handler trap (`trap ':' INT TERM`, under which systemctl would die on the second signal) passed it. I added the reviewer's one-line check myself, because it is a test-only assertion with a named mutation. `95c3260` asserts that the fake's `units/rmp-restore-migrate.service` reads `inactive` after the restore. Evidence `wp26-b2/r3fix-evidence/`: at the head, 2 passed; with the handler trap, 2 failed at `tests/test_backup_script.py:1457` (`assert stopped.is_file() and …`), leftover 0 in both.
+
+**The programme's verify of `ad5375a`** (`b3o8x8hge`) passed its default run (2317 passed, 1 skipped, 11:24-11:41Z). I stopped it during the coding-job run, so that the five layouts run on the final PR head instead. The harness's exit trap stopped its scope and removed its temp directories; nothing was left.
+
+**Ship:**
+- Two commits are added on `95c3260`: `docs/VISION_CONFORMANCE.md` takes the programme's copy (ledger `PRG-docs-conformance-strikes`: rows R-04, R-20, R-22, R-103, R-115, R-116, R-122, R-123, R-128 and R-132 struck, a note on R-125), and `docs/PLATFORM_HARDENING_PROGRESS.md` mirrors this log through this entry.
+- Then come a frozen snapshot of that head, the five layouts, the PR, CI, the gate, the squash merge and the deploy watch. This is WP-09 batch 7's first real deploy canary.
+- The copy keeps both conditions of `tests/test_qdrant_service_scripts.py`, the test that reads it: no `docker-compose.qdrant.yml`, and an unchanged R-148 row.
