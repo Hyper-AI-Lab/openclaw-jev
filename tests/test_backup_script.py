@@ -1341,9 +1341,13 @@ def test_no_schema_step_when_rmp_db_was_not_restored(host):
     # Another database's failure does not keep the step from a restored rmp_db.
     result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="temporal")
     assert result.returncode == 1 and [record["argv"] for record in host.log("systemd-run.log")] == [MIGRATE]
-    result = host.restore(dest, FAKE_PGRESTORE_FAIL="rmp_db")
+    assert "After rmp_db is restored again" not in result.stderr
+    result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="rmp_db")
     assert result.returncode == 1 and "Restore INCOMPLETE: not restored: postgres\n" in result.stderr
     assert host.log("systemd-run.log") == [] and "Bringing rmp_db" not in result.stdout
+    # A restore of rmp_db by hand, which the runbook's failed-part paragraph names, needs the step too.
+    assert ("Restore INCOMPLETE: not restored: postgres\nAfter rmp_db is restored again, bring it to the checkout's "
+            "schema before starting anything: " + " ".join(["systemd-run", *MIGRATE]) + "\n") in result.stderr
 
 
 def test_a_signal_during_the_schema_step_stops_it(host):

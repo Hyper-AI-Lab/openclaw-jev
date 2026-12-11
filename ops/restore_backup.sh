@@ -171,6 +171,10 @@ finish() {
   if [[ -n "${CHANGED}" ]] && (( rc != 0 || ${#FAILED[@]} )); then
     if (( ${#FAILED[@]} )); then
       echo "Restore INCOMPLETE: not restored: ${FAILED[*]}" >&2
+      # rmp_db's own restore failed, so its schema step never ran: a restore of it by hand needs that step too.
+      if [[ " ${FAILED[*]} " == *" ${PART[rmp_db]} "* ]]; then
+        echo "After rmp_db is restored again, bring it to the checkout's schema before starting anything: ${RERUN}" >&2
+      fi
     fi
     if (( rc != 0 )); then
       echo "Restore INCOMPLETE: it ended before its last step (exit ${rc})" >&2
