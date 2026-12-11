@@ -252,7 +252,7 @@ if [[ -s "${SRC}/rmp_db.dump" && " ${FAILED[*]} " != *" ${PART[rmp_db]} "* ]] \
   "${MIGRATE[@]}" || code=$?
   MIGRATING=""
   if (( code )); then
-    echo "rmp_db is not at the checkout's schema: the migrate: lines above say why. Once the cause is fixed, run: ${RERUN}" >&2
+    echo "rmp_db is not at the checkout's schema: the migrate: lines above say why, or, if there are none, journalctl -u rmp-restore-migrate does. Once the cause is fixed, run: ${RERUN}" >&2
     FAILED+=("rmp_db schema")
   fi
 fi

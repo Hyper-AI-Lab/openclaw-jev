@@ -1327,7 +1327,10 @@ def test_a_failed_schema_step_leaves_every_unit_stopped(host):
     assert _verbs(host, "stop") == STOPS and _verbs(host, "start") == []
     assert ("migrate: the gate refused: rmp_db differs from baseline.json as listed; nothing was written\n"
             in result.stdout)
-    assert ("rmp_db is not at the checkout's schema: the migrate: lines above say why. Once the cause is fixed, run: "
+    # --quiet keeps systemd-run's own summary off the terminal: a unit that never ran the wrapper (a venv not built
+    # yet, a missing environment file) prints no migrate: line, and its journal says why.
+    assert ("rmp_db is not at the checkout's schema: the migrate: lines above say why, or, if there are none, "
+            "journalctl -u rmp-restore-migrate does. Once the cause is fixed, run: "
             + " ".join(["systemd-run", *MIGRATE]) + "\n") in result.stderr
     assert "Restore INCOMPLETE: not restored: rmp_db schema\n" in result.stderr
     assert f"When the stores are whole, start them with: systemctl start {' '.join(STARTS)}\n" in result.stderr
