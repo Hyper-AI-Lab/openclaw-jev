@@ -152,15 +152,19 @@ finish() {
   local rc=$? unit
   # Neither a lost output nor a hang-up may end this before it starts what the restore stopped: a write to a terminal
   # that hung up fails (EIO), one to a `| tee` that died raises SIGPIPE, and the kernel sends a second HUP when the
-  # login shell exits. Ctrl-C and a kill still end it.
+  # login shell exits. Ctrl-C and a kill still end it, except after an interrupted schema step (below).
   set +e
   trap '' PIPE HUP
   local start=() not_started=()
   # Bash runs this trap with status 0 after a signal it does not trap: an exit before the last step fails either way.
   [[ -n "${DONE}" ]] || (( rc )) || rc=1
   # A signal ended the restore during the schema step: it ended systemd-run, which only started the unit, so the
-  # wrapper runs on. Each revision is its own transaction: Postgres rolls back the one the stop cuts short.
+  # wrapper runs on. Each revision is its own transaction: Postgres rolls back the one the stop cuts short. A second
+  # Ctrl-C or a kill would end the restore before its report, the rerun command included, so from here both are
+  # ignored, by systemctl too, until it exits: this branch starts nothing and always ends in the failed-part report and
+  # exit 1, and the unit's stop timeout bounds the stop.
   if [[ -n "${MIGRATING}" ]]; then
+    trap '' INT TERM
     systemctl stop rmp-restore-migrate.service
     FAILED+=("rmp_db schema")
     echo "rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it again: ${RERUN}" >&2

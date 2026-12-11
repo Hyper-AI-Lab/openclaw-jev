@@ -23,7 +23,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
-from signal import SIGINT, SIGKILL
+from signal import SIGINT, SIGKILL, SIGTERM
 
 import pytest
 
@@ -190,6 +190,8 @@ FAKE_SIGNAL_ON_START=<unit>=<signal> once it has started it. A '+self' suffix (<
 with the same signal, as a real hang-up does to the whole foreground job, so bash reports the killed child.
 FAKE_TIMER_RUN=<timer>=<n> keeps the timer's service active for n is-active calls after the timer starts, or in the
 state FAKE_TIMER_RUN_STATE names: activating is how a Type=oneshot service shows its run.
+FAKE_STOP_HOLD=<unit>=<seconds> holds that unit's stop for that long, as a unit still stopping holds the real one. A
+signal then ends the fake as it ends systemctl, unless the restore ignores it, which the fake inherits.
 """
 import hashlib, json, os, signal, sys, time
 args, env = sys.argv[1:], os.environ.get
@@ -239,6 +241,11 @@ if verb == "stop":
         if env("FAKE_STOP_FAIL") and path(env("FAKE_STOP_FAIL")) == path(unit):
             print(f"Job for {unit} failed.", file=sys.stderr)
             sys.exit(1)
+        held, _, seconds = env("FAKE_STOP_HOLD", "").partition("=")
+        if held and path(held) == path(unit):
+            if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            time.sleep(float(seconds))
         put(unit, "inactive")
         trigger, _, deploy = env("FAKE_DEPLOY_ON_STOP", "").partition("=")
         if trigger and path(trigger) == path(unit):
@@ -1401,6 +1408,52 @@ def test_a_signal_during_the_schema_step_stops_it(host):
     assert "Restore INCOMPLETE: it ended before its last step (exit 130)\n" in output
     assert f"When the stores are whole, start them with: systemctl start {' '.join(STARTS)}\n" in output
     assert "Restoring Qdrant collections..." not in output and "Restore complete." not in output
+
+
+@pytest.mark.parametrize("signal, status", [(SIGINT, "130"), (SIGTERM, "143")], ids=["INT", "TERM"])
+def test_a_second_signal_cannot_cut_the_report_of_a_stopped_schema_step(host, signal, status):
+    """A second Ctrl-C, or a kill, while the restore stops the interrupted step would end it before it says how to run
+    the step again. The stop is PID 1's job by then, and the restore starts nothing after it, so it ignores both."""
+    _, dest, _, _ = host.run()
+    out = host.tmp / "restore.out"
+    with open(out, "wb") as output:
+        restore = host.spawn(dest, output, new_session=True, RMP_ENV_FILE=None, FAKE_MIGRATE_WAIT="1",
+                             FAKE_STOP_HOLD="rmp-restore-migrate.service=3")
+    try:
+        restore.stdin.write(b"y\n")
+        restore.stdin.close()
+        deadline = time.monotonic() + 120
+        while not host.log("systemd-run.log"):
+            assert time.monotonic() < deadline and restore.poll() is None, out.read_text()
+            time.sleep(0.05)
+        os.killpg(restore.pid, signal)
+        # The fake holds the stop for 3 s, so the second signal reaches the restore and systemctl while it runs.
+        while "rmp-restore-migrate.service" not in (host.state / "systemctl.log").read_text():
+            assert time.monotonic() < deadline and restore.poll() is None, out.read_text()
+            time.sleep(0.05)
+        os.killpg(restore.pid, signal)
+        assert restore.wait(timeout=300) == 1, out.read_text()
+    finally:
+        if restore.poll() is None:
+            os.killpg(restore.pid, SIGKILL)
+            restore.wait()
+    output = out.read_text()
+    calls = _in_order(host)
+    [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
+    assert [argv for _, argv, _ in calls[step + 1:]] == [["stop", "rmp-restore-migrate.service"]]
+    assert _verbs(host, "stop") == [*STOPS, "rmp-restore-migrate.service"] and _verbs(host, "start") == []
+    units = " ".join(STARTS)
+    # The whole report of a stopped step, as when no second signal comes.
+    assert output.endswith(
+        "rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it "
+        "again: " + " ".join(["systemd-run", *MIGRATE]) + "\n"
+        "Restore INCOMPLETE: not restored: rmp_db schema\n"
+        f"Restore INCOMPLETE: it ended before its last step (exit {status})\n"
+        f"Left stopped, because a store may be half restored: {units}\n"
+        f"When the stores are whole, start them with: systemctl start {units}\n"
+        "Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: "
+        "each starts rmp-api, whose loops write to rmp_db as soon as it starts\n"), output
+    assert "Restoring Qdrant collections..." not in output
 
 
 @pytest.mark.parametrize("signal, status", [("HUP", "129"), ("INT", "130"), ("TERM", "143"), ("USR1", "1")])
