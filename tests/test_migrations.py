@@ -1232,7 +1232,8 @@ def test_after_restore_skips_the_window_and_the_backup_guard_only(pg_server, pg_
                                                                    monkeypatch):
     """upgrade --after-restore, which ops/restore_backup.sh runs on the backup it verified while the backups are
     stopped (WP26-28): the backup window, the backup guard and the data revisions' 6 h rule do not hold; the pg_dump
-    check, the gate and the refusal of an empty database do."""
+    check, the advisory lock, the gate, the rule for a database ahead of the tree and the refusal of an empty database
+    do."""
     location = _tree(tmp_path, "tree", {"0002_data.py": DATA_REVISION})
     seven = make_backup(tmp_path / "seven", age_h=7)
     assert _upgrade(pg_database.url, allow_empty=True) == 0
@@ -1262,11 +1263,34 @@ def test_after_restore_skips_the_window_and_the_backup_guard_only(pg_server, pg_
         finally:
             dump.close()
         assert _result(lines)["error"] == f"not now: pg_dump is reading this database (pid {pid})"
+        monkeypatch.setattr(migrate, "LOCK_WAIT_SEC", 1)
+        monkeypatch.setattr(migrate, "LOCK_POLL_SEC", 0.2)
+        holder = _engine(other.url).connect()
+        try:
+            holder.exec_driver_sql(f"SELECT pg_advisory_lock({migrate.LOCK_KEY})")
+            holder.commit()
+            lines = []
+            assert _upgrade(other.url, lines, after_restore=True) == 75
+        finally:
+            holder.close()
+        assert _result(lines)["error"] == f"not now: another run holds the advisory lock {migrate.LOCK_KEY}"
+        assert _version(other.url) is None
         _execute(other.url, "ALTER TABLE tasks ADD COLUMN wp26_extra integer")
         lines = []
         assert _upgrade(other.url, lines, after_restore=True) == 3
         assert "migrate: gate: + column tasks.wp26_extra: integer" in lines
         assert _version(other.url) is None
+    # A dump taken while a revision this checkout lacks was deployed: ahead, and without a column of head.json.
+    with pg_server.database() as ahead:
+        assert _upgrade(ahead.url, allow_empty=True) == 0
+        _execute(ahead.url, "UPDATE alembic_version SET version_num = '0099_from_a_later_tree'",
+                 "ALTER TABLE tasks DROP COLUMN priority")
+        lines = []
+        assert _upgrade(ahead.url, lines, after_restore=True) == 1
+        assert "migrate: lacking: column tasks.priority" in lines
+        assert _result(lines)["error"] == ("rmp_db is at 0099_from_a_later_tree, which this tree does not have, and "
+                                           "lacks what this tree needs")
+        assert _version(ahead.url) == ["0099_from_a_later_tree"]
     with pg_server.database() as empty:
         lines = []
         assert _upgrade(empty.url, lines, after_restore=True) == 1
