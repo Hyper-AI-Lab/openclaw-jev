@@ -1089,9 +1089,12 @@ def test_the_watcher_holds_no_transaction_between_polls(pg_database, tmp_path, m
         holder.join(30)
         runner.join(60)
     assert lines[-1] == 0, "\n".join(lines)
-    assert samples and {state for state, _ in samples} <= {"idle", "active"}, samples
-    assert [xmin for state, xmin in samples if state == "idle"] == [None] * len(
-        [state for state, _ in samples if state == "idle"]) and ("idle", None) in samples
+    # A backend shows its application_name with no state while it starts, until its first ReadyForQuery: it holds no
+    # transaction between polls yet, so those rows are disregarded.
+    started = [(state, xmin) for state, xmin in samples if state is not None]
+    assert started and {state for state, _ in started} <= {"idle", "active"}, samples
+    assert [xmin for state, xmin in started if state == "idle"] == [None] * len(
+        [state for state, _ in started if state == "idle"]) and ("idle", None) in started
 
 
 def test_the_watcher_connects_without_the_hstore_probe(pg_database, monkeypatch):
