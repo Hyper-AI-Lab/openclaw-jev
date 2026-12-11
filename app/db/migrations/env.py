@@ -10,7 +10,8 @@ from app.db.models import Base
 
 # The indexes only the database declares (drift D11): the baseline creates them and the catalog fingerprint checks
 # their definitions, which compare_metadata cannot (GIN expressions, a partial index); no model declares them. Each
-# was created by app/db/database.py's _MIGRATIONS, at the line given.
+# was created by _MIGRATIONS in app/db/database.py (removed in WP-26 batch 2; the line numbers are 892afd6's), at the
+# line given.
 DB_ONLY_INDEXES = frozenset({
     "ix_tasks_goal_fts",  # database.py:121
     "ix_task_registry_fts",  # database.py:122
