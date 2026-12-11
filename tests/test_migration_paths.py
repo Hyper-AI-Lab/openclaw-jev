@@ -12,8 +12,10 @@ SCHEMA_FREEZE = (
     "`app/db/migrations/versions/`, and no change in `app/db/models.py` to a table, to a column's presence, type, "
     "nullability or server default, to an index or to a constraint (ordering rule 44). Python-side `default=` and "
     "`onupdate=` arguments are not schema and are not frozen.")
-DDL = re.compile(r"ALTER\s+TABLE|CREATE\s+TABLE|CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+(TABLE|INDEX|EXTENSION)",
-                 re.IGNORECASE)
+# SQL's table and index statements, and SQLAlchemy's metadata.create_all and drop_all, called or passed on: init_db
+# ran conn.run_sync(Base.metadata.create_all).
+DDL = re.compile(rb"ALTER\s+TABLE|CREATE\s+TABLE|CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+(TABLE|INDEX|EXTENSION)"
+                 rb"|\b(create|drop)_all\b", re.IGNORECASE)
 # TRANSCRIPT_TABLE is a marker string the preflight looks for in OpenClaw's dist (the gateway's own transcript store),
 # not DDL on rmp_db.
 NOT_DDL = ("ops/openclaw_preflight.py",)
@@ -34,18 +36,16 @@ def test_no_revision_beyond_the_baseline_until_wp26_batch_6():
 
 def test_no_table_or_index_ddl_outside_the_migrations():
     # A DDL path that bypasses Alembic makes drift; the hand-run ops/migrate_task_registry_schema.sh made part of
-    # live's, and init_db's _MIGRATIONS ran at every API start until WP-26 batch 2 (D-19).
+    # live's, and init_db's create_all and _MIGRATIONS ran at every API start until WP-26 batch 2 (D-19).
     found = []
     for path in sorted(path for root in ("app", "ops") for path in (REPO / root).rglob("*")
                        if path.is_file() and "__pycache__" not in path.parts and MIGRATIONS not in path.parents):
         name = path.relative_to(REPO).as_posix()
         if name in NOT_DDL:
             continue
-        try:
-            source = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+        # Its bytes: a file that is not UTF-8 text is searched too, not skipped.
+        source = path.read_bytes()
         for match in DDL.finditer(source):
-            line = source.count("\n", 0, match.start()) + 1
-            found.append(f"{name}:{line}: {match.group(0)}")
+            line = source.count(b"\n", 0, match.start()) + 1
+            found.append(f"{name}:{line}: {match.group(0).decode()}")
     assert found == [], "table or index DDL outside app/db/migrations/:\n" + "\n".join(found)
