@@ -25,7 +25,7 @@ from app.config import (
     is_development_mode,
     should_suspend_interception,
 )
-from app.db.database import get_db, init_db
+from app.db.database import get_db
 from app.db.models import Artifact, Event, MemoryItem, Observation, ProcessRun, Task
 from app.metrics import format_prometheus, get_counters, inc as metrics_inc
 from app.orchestrator.decision_engine import INTAKE_PLACEHOLDER
@@ -83,7 +83,6 @@ MODEL_CATALOG = _live_model_catalog()
 async def lifespan(app: FastAPI):
     global _reconciler_stop, _reconciler_task, _scanner_stop, _scanner_task
     global _cron_stop, _cron_task, _vector_stop, _vector_task
-    await init_db()
     load_settings()
     init_telemetry("rmp-api")
     instrument_fastapi(app)

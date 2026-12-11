@@ -1,5 +1,5 @@
-"""ops/backup.sh and the restore scripts end to end, against fake pg_dump, pg_restore, sudo, systemctl, restic and
-Qdrant API.
+"""ops/backup.sh and the restore scripts end to end, against fake pg_dump, pg_restore, sudo, systemctl, systemd-run,
+restic and Qdrant API.
 
 The scripts run from outside the checkout (as rmp-backup.service does, with no working directory), with their data,
 settings and OpenClaw home in the test's tmp tree, so nothing live is read. A script runs only when every tool it
@@ -23,6 +23,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from signal import SIGINT, SIGKILL, SIGTERM
 
 import pytest
 
@@ -189,6 +190,8 @@ FAKE_SIGNAL_ON_START=<unit>=<signal> once it has started it. A '+self' suffix (<
 with the same signal, as a real hang-up does to the whole foreground job, so bash reports the killed child.
 FAKE_TIMER_RUN=<timer>=<n> keeps the timer's service active for n is-active calls after the timer starts, or in the
 state FAKE_TIMER_RUN_STATE names: activating is how a Type=oneshot service shows its run.
+FAKE_STOP_HOLD=<unit>=<seconds> holds that unit's stop for that long, as a unit still stopping holds the real one. A
+signal then ends the fake as it ends systemctl, unless the restore ignores it, which the fake inherits.
 """
 import hashlib, json, os, signal, sys, time
 args, env = sys.argv[1:], os.environ.get
@@ -238,6 +241,11 @@ if verb == "stop":
         if env("FAKE_STOP_FAIL") and path(env("FAKE_STOP_FAIL")) == path(unit):
             print(f"Job for {unit} failed.", file=sys.stderr)
             sys.exit(1)
+        held, _, seconds = env("FAKE_STOP_HOLD", "").partition("=")
+        if held and path(held) == path(unit):
+            if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            time.sleep(float(seconds))
         put(unit, "inactive")
         trigger, _, deploy = env("FAKE_DEPLOY_ON_STOP", "").partition("=")
         if trigger and path(trigger) == path(unit):
@@ -298,12 +306,28 @@ if os.environ.get("FAKE_RESTIC_FAIL") == sys.argv[1]:
     sys.exit(1)
 '''
 
+FAKE_SYSTEMD_RUN = r'''#!/usr/bin/env python3
+"""systemd-run, as the restore's schema step runs the migration wrapper: each call's argv is recorded in
+${FAKE_STATE}/systemd-run.log. FAKE_MIGRATE_EXIT=<n> ends it with that status, after a line as the wrapper's own.
+FAKE_MIGRATE_WAIT=1 keeps it waiting for its unit until a signal ends it, which SIGINT does at once."""
+import json, os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+with open(os.path.join(os.environ["FAKE_STATE"], "systemd-run.log"), "a") as log:
+    log.write(json.dumps({"t": time.monotonic_ns(), "argv": sys.argv[1:]}) + "\n")
+while os.environ.get("FAKE_MIGRATE_WAIT") == "1":
+    signal.pause()
+code = int(os.environ.get("FAKE_MIGRATE_EXIT") or 0)
+if code:
+    print("migrate: the gate refused: rmp_db differs from baseline.json as listed; nothing was written")
+sys.exit(code)
+'''
+
 FAKES = {"curl": FAKE_CURL, "pg_dump": FAKE_PG_DUMP, "sudo": FAKE_SUDO, "pg_restore": FAKE_PG_RESTORE,
          "systemctl": FAKE_SYSTEMCTL, "sleep": FAKE_SLEEP, "dropdb": FAKE_REFUSED, "createdb": FAKE_REFUSED,
-         "openclaw": FAKE_OPENCLAW, "restic": FAKE_RESTIC}
+         "openclaw": FAKE_OPENCLAW, "restic": FAKE_RESTIC, "systemd-run": FAKE_SYSTEMD_RUN}
 # The fakes' logs, which each call of host.run() starts without.
 LOGS = ("systemctl.log", "sudo.log", "sleep.log", "refused.log", "curl-argv.log", "pg_restore.log", "restic.log",
-        "python.log")
+        "python.log", "systemd-run.log")
 
 
 def _store(path, rows):
@@ -409,10 +433,12 @@ def host(tmp_path):
     def restore(src, answer="y\n", **extra):
         return run(RESTORE, str(src), answer=answer, **extra)[0]
 
-    def spawn(src, output, **extra):
-        """The restore running, its stdin a pipe the test writes, its stdout and stderr both going to ``output``."""
+    def spawn(src, output, new_session=False, **extra):
+        """The restore running, its stdin a pipe the test writes, its stdout and stderr both going to ``output``.
+        With ``new_session`` it leads a process group of its own, which a test signals as a terminal's Ctrl-C does."""
         return subprocess.Popen(["bash", str(RESTORE), str(src)], env=prepared(RESTORE, extra), cwd=tmp_path,
-                                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+                                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=new_session)
 
     def log(name):
         path = state / name
@@ -1216,8 +1242,9 @@ def test_restore_pg_database_refuses_a_missing_dump_and_reports_a_failed_restore
 
 
 def _in_order(host):
-    """systemctl's and sudo's calls, merged in the order they were made, as (tool, argv, record)."""
-    calls = [(record["t"], tool, record) for tool in ("systemctl", "sudo") for record in host.log(f"{tool}.log")]
+    """systemctl's, sudo's and systemd-run's calls, merged in the order they were made, as (tool, argv, record)."""
+    calls = [(record["t"], tool, record) for tool in ("systemctl", "sudo", "systemd-run")
+             for record in host.log(f"{tool}.log")]
     return [(tool, record["argv"], record) for _, tool, record in sorted(calls, key=lambda call: call[0])]
 
 
@@ -1263,7 +1290,8 @@ def test_a_gateway_waiting_to_restart_is_stopped_and_started_again_and_an_inacti
 
 
 def test_a_restore_that_fails_after_its_first_database_step_starts_nothing(host):
-    """rmp-api runs create_all on rmp_db at start, and the watchdog would restart Temporal on a partial database."""
+    """rmp-api's loops write to rmp_db as soon as it starts, and the watchdog would restart Temporal on a partial
+    database."""
     _, dest, _, _ = host.run()
     result = host.restore(dest, FAKE_PGRESTORE_FAIL="temporal")
     assert result.returncode == 1
@@ -1273,7 +1301,172 @@ def test_a_restore_that_fails_after_its_first_database_step_starts_nothing(host)
     assert f"Left stopped, because a store may be half restored: {units}\n" in result.stderr
     assert f"When the stores are whole, start them with: systemctl start {units}\n" in result.stderr
     assert ("Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: "
-            "each starts rmp-api, which runs create_all on rmp_db\n") in result.stderr
+            "each starts rmp-api, whose loops write to rmp_db as soon as it starts\n") in result.stderr
+
+
+# The restore's schema step: the checkout's wrapper on rmp_db, as a transient unit with rmp's environment file.
+MIGRATE = ["--wait", "--pipe", "--collect", "--quiet", "--unit=rmp-restore-migrate", "-p", f"WorkingDirectory={REPO}",
+           "-p", f"Environment=PYTHONPATH={REPO}", "-p", "EnvironmentFile=/etc/rmp/rmp.env", sys.executable, "-m",
+           "app.db.migrate", "upgrade", "--after-restore"]
+
+
+def test_a_restore_migrates_rmp_db_before_it_starts_anything(host):
+    """No start of rmp-api brings an older dump up to date any more (WP-26 batch 2): the restore does, after rmp_db's
+    pg_restore and before its first start."""
+    _, dest, _, _ = host.run()
+    result = host.restore(dest, RMP_ENV_FILE=None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = _in_order(host)
+    [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
+    rmp_db = next(i for i, (tool, _, record) in enumerate(calls)
+                  if tool == "sudo" and record["stdin_sha256"] == _sha256(dest / "rmp_db.dump"))
+    first_start = next(i for i, (tool, argv, _) in enumerate(calls) if tool == "systemctl" and argv[0] == "start")
+    assert rmp_db < step < first_start
+    assert calls[step][1] == MIGRATE
+    assert ("Restoring the temporal_visibility database...\nBringing rmp_db to the checkout's schema...\n"
+            in result.stdout)
+
+
+def test_a_failed_schema_step_leaves_every_unit_stopped(host):
+    _, dest, _, _ = host.run()
+    result = host.restore(dest, RMP_ENV_FILE=None, FAKE_MIGRATE_EXIT="1")
+    assert result.returncode == 1
+    assert _verbs(host, "stop") == STOPS and _verbs(host, "start") == []
+    assert ("migrate: the gate refused: rmp_db differs from baseline.json as listed; nothing was written\n"
+            in result.stdout)
+    # --quiet keeps systemd-run's own summary off the terminal: a unit that never ran the wrapper (a venv not built
+    # yet, a missing environment file) prints no migrate: line, and its journal says why.
+    assert ("rmp_db is not at the checkout's schema: the migrate: lines above say why, or, if there are none, "
+            "journalctl -u rmp-restore-migrate does. Once the cause is fixed, run: "
+            + " ".join(["systemd-run", *MIGRATE]) + "\n") in result.stderr
+    assert "Restore INCOMPLETE: not restored: rmp_db schema\n" in result.stderr
+    assert f"When the stores are whole, start them with: systemctl start {' '.join(STARTS)}\n" in result.stderr
+
+
+def test_no_schema_step_when_rmp_db_was_not_restored(host):
+    _, dest, _, _ = host.run()
+    # The restores that complete come first: a failed one leaves every unit stopped, and a later run starts only what
+    # it stopped itself. A checkout without the wrapper: rmp_db is restored, and there is nothing to run.
+    checkout = host.tmp / "checkout"
+    for part in ("app", "ops"):
+        shutil.copytree(REPO / part, checkout / part, ignore=shutil.ignore_patterns("__pycache__"))
+    (checkout / "app" / "db" / "migrate.py").unlink()
+    result = host.restore(dest, RMP_ROOT=str(checkout))
+    assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
+    assert len(host.log("sudo.log")) == 3 and host.log("systemd-run.log") == []
+    assert "Bringing rmp_db" not in result.stdout
+    # A backup without rmp_db's dump never replaced rmp_db: the step, which skips the backup guard because the
+    # database is the verified backup, would write to the database as it was.
+    without = host.tmp / "without-rmp_db"
+    shutil.copytree(dest, without)
+    (without / "rmp_db.dump").unlink()
+    result = host.restore(without)
+    assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
+    assert len(host.log("sudo.log")) == 2 and host.log("systemd-run.log") == []
+    assert "Bringing rmp_db" not in result.stdout
+    # Nor did an empty one, which the database loop skips.
+    (without / "rmp_db.dump").touch()
+    result = host.restore(without)
+    assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
+    assert len(host.log("sudo.log")) == 2 and host.log("systemd-run.log") == []
+    assert "Bringing rmp_db" not in result.stdout
+    # Another database's failure does not keep the step from a restored rmp_db.
+    result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="temporal")
+    assert result.returncode == 1 and [record["argv"] for record in host.log("systemd-run.log")] == [MIGRATE]
+    assert "After rmp_db is restored again" not in result.stderr
+    result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="rmp_db")
+    assert result.returncode == 1 and "Restore INCOMPLETE: not restored: postgres\n" in result.stderr
+    assert host.log("systemd-run.log") == [] and "Bringing rmp_db" not in result.stdout
+    # A restore of rmp_db by hand, which the runbook's failed-part paragraph names, needs the step too.
+    assert ("Restore INCOMPLETE: not restored: postgres\nAfter rmp_db is restored again, bring it to the checkout's "
+            "schema before starting anything: " + " ".join(["systemd-run", *MIGRATE]) + "\n") in result.stderr
+    # Where the step could run: a checkout without the wrapper names no command it cannot run.
+    result = host.restore(dest, RMP_ROOT=str(checkout), FAKE_PGRESTORE_FAIL="rmp_db")
+    assert result.returncode == 1 and "Restore INCOMPLETE: not restored: postgres\n" in result.stderr
+    assert host.log("systemd-run.log") == [] and "After rmp_db is restored again" not in result.stderr
+
+
+def test_a_signal_during_the_schema_step_stops_it(host):
+    """systemd-run --wait only starts the transient unit: a Ctrl-C ends systemd-run and the restore, while the wrapper
+    runs on. The restore stops the unit, and the schema is a part not restored."""
+    _, dest, _, _ = host.run()
+    out = host.tmp / "restore.out"
+    with open(out, "wb") as output:
+        restore = host.spawn(dest, output, new_session=True, RMP_ENV_FILE=None, FAKE_MIGRATE_WAIT="1")
+    try:
+        restore.stdin.write(b"y\n")
+        restore.stdin.close()
+        deadline = time.monotonic() + 120
+        while not host.log("systemd-run.log"):
+            assert time.monotonic() < deadline and restore.poll() is None, out.read_text()
+            time.sleep(0.05)
+        # A terminal's Ctrl-C reaches its whole foreground process group: the restore and systemd-run alike.
+        os.killpg(restore.pid, SIGINT)
+        assert restore.wait(timeout=300) == 1, out.read_text()
+    finally:
+        if restore.poll() is None:
+            os.killpg(restore.pid, SIGKILL)
+            restore.wait()
+    output = out.read_text()
+    calls = _in_order(host)
+    [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
+    assert [argv for _, argv, _ in calls[step + 1:]] == [["stop", "rmp-restore-migrate.service"]]
+    assert _verbs(host, "stop") == [*STOPS, "rmp-restore-migrate.service"] and _verbs(host, "start") == []
+    assert ("rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it "
+            "again: " + " ".join(["systemd-run", *MIGRATE]) + "\n") in output
+    assert "Restore INCOMPLETE: not restored: rmp_db schema\n" in output
+    assert "Restore INCOMPLETE: it ended before its last step (exit 130)\n" in output
+    assert f"When the stores are whole, start them with: systemctl start {' '.join(STARTS)}\n" in output
+    assert "Restoring Qdrant collections..." not in output and "Restore complete." not in output
+
+
+@pytest.mark.parametrize("signal, status", [(SIGINT, "130"), (SIGTERM, "143")], ids=["INT", "TERM"])
+def test_a_second_signal_cannot_cut_the_report_of_a_stopped_schema_step(host, signal, status):
+    """A second Ctrl-C, or a kill, while the restore stops the interrupted step would end it before it says how to run
+    the step again. The stop is PID 1's job by then, and the restore starts nothing after it, so it ignores both."""
+    _, dest, _, _ = host.run()
+    out = host.tmp / "restore.out"
+    with open(out, "wb") as output:
+        restore = host.spawn(dest, output, new_session=True, RMP_ENV_FILE=None, FAKE_MIGRATE_WAIT="1",
+                             FAKE_STOP_HOLD="rmp-restore-migrate.service=3")
+    try:
+        restore.stdin.write(b"y\n")
+        restore.stdin.close()
+        deadline = time.monotonic() + 120
+        while not host.log("systemd-run.log"):
+            assert time.monotonic() < deadline and restore.poll() is None, out.read_text()
+            time.sleep(0.05)
+        os.killpg(restore.pid, signal)
+        # The fake holds the stop for 3 s, so the second signal reaches the restore and systemctl while it runs.
+        while "rmp-restore-migrate.service" not in (host.state / "systemctl.log").read_text():
+            assert time.monotonic() < deadline and restore.poll() is None, out.read_text()
+            time.sleep(0.05)
+        os.killpg(restore.pid, signal)
+        assert restore.wait(timeout=300) == 1, out.read_text()
+    finally:
+        if restore.poll() is None:
+            os.killpg(restore.pid, SIGKILL)
+            restore.wait()
+    output = out.read_text()
+    calls = _in_order(host)
+    [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
+    assert [argv for _, argv, _ in calls[step + 1:]] == [["stop", "rmp-restore-migrate.service"]]
+    assert _verbs(host, "stop") == [*STOPS, "rmp-restore-migrate.service"] and _verbs(host, "start") == []
+    # The held stop ran to its end: systemctl ignored the second signal as well, so the stop is PID 1's job.
+    stopped = host.state / "units" / "rmp-restore-migrate.service"
+    assert stopped.is_file() and stopped.read_text() == "inactive"
+    units = " ".join(STARTS)
+    # The whole report of a stopped step, as when no second signal comes.
+    assert output.endswith(
+        "rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it "
+        "again: " + " ".join(["systemd-run", *MIGRATE]) + "\n"
+        "Restore INCOMPLETE: not restored: rmp_db schema\n"
+        f"Restore INCOMPLETE: it ended before its last step (exit {status})\n"
+        f"Left stopped, because a store may be half restored: {units}\n"
+        f"When the stores are whole, start them with: systemctl start {units}\n"
+        "Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: "
+        "each starts rmp-api, whose loops write to rmp_db as soon as it starts\n"), output
+    assert "Restoring Qdrant collections..." not in output
 
 
 @pytest.mark.parametrize("signal, status", [("HUP", "129"), ("INT", "130"), ("TERM", "143"), ("USR1", "1")])

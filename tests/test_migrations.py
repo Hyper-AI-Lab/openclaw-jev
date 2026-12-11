@@ -18,12 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Tuple
 
+import psycopg2.extras
 import pytest
 from alembic import command as alembic_command
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.pool import NullPool
 
 from app.db import fingerprint, migrate
@@ -861,6 +862,28 @@ def test_a_database_ahead_with_only_index_and_default_differences_is_skipped(pg_
         "migrate: drift:")]
 
 
+def test_an_ahead_database_keeps_a_unique_index_under_any_name_but_not_as_a_non_unique_one(pg_database):
+    # A unique index of head.json is there when a valid unique index has its table, method, key columns and
+    # predicate (D-6), whatever its name: pg_get_indexdef quotes one with a space.
+    assert _upgrade(pg_database.url, allow_empty=True) == 0
+    _execute(pg_database.url,
+             "UPDATE alembic_version SET version_num = '0099_from_a_later_tree'",
+             "DROP INDEX ix_side_effect_idempotency",
+             "DROP INDEX ix_side_effect_receipts_idempotency_key",
+             'CREATE UNIQUE INDEX "twin with space" ON side_effect_receipts (idempotency_key)')
+    lines = []
+    assert _upgrade(pg_database.url, lines) == 0, "\n".join(lines)
+    assert not [line for line in lines if line.startswith("migrate: lacking:")]
+    _execute(pg_database.url,
+             'DROP INDEX "twin with space"',
+             'CREATE INDEX "twin with space" ON side_effect_receipts (idempotency_key)')
+    lines = []
+    assert _upgrade(pg_database.url, lines) == 1
+    assert [line for line in lines if line.startswith("migrate: lacking:")] == [
+        f"migrate: lacking: unique index {name}: CREATE UNIQUE INDEX {name} ON public.side_effect_receipts USING btree "
+        "(idempotency_key)" for name in ("ix_side_effect_idempotency", "ix_side_effect_receipts_idempotency_key")]
+
+
 @pytest.mark.parametrize("sibling, database_change, lacked", [
     ({"0002_s.py": _revision("0002_s", HEAD, 'op.execute("ALTER TABLE tasks ADD CONSTRAINT wp26_priority_check '
                                              'CHECK (priority >= 0) NOT VALID")')},
@@ -1066,9 +1089,37 @@ def test_the_watcher_holds_no_transaction_between_polls(pg_database, tmp_path, m
         holder.join(30)
         runner.join(60)
     assert lines[-1] == 0, "\n".join(lines)
-    assert samples and {state for state, _ in samples} <= {"idle", "active"}, samples
-    assert [xmin for state, xmin in samples if state == "idle"] == [None] * len(
-        [state for state, _ in samples if state == "idle"]) and ("idle", None) in samples
+    # A backend shows its application_name with no state while it starts, until its first ReadyForQuery: it holds no
+    # transaction between polls yet, so those rows are disregarded.
+    started = [(state, xmin) for state, xmin in samples if state is not None]
+    assert started and {state for state, _ in started} <= {"idle", "active"}, samples
+    assert [xmin for state, xmin in started if state == "idle"] == [None] * len(
+        [state for state, _ in started if state == "idle"]) and ("idle", None) in started
+
+
+def test_the_watcher_connects_without_the_hstore_probe(pg_database, monkeypatch):
+    # psycopg2's dialect probes hstore's OIDs at connect, in a transaction, before the engine sets AUTOCOMMIT: once the
+    # test above's first sample was ('idle in transaction', None). The watcher here watches no backend (pid 0).
+    real, probes, polls = psycopg2.extras.HstoreAdapter.get_oids, [], []
+
+    def get_oids(cls, conn_or_curs):
+        probes.append(conn_or_curs)
+        return real(conn_or_curs)
+
+    monkeypatch.setattr(psycopg2.extras.HstoreAdapter, "get_oids", classmethod(get_oids))
+    monkeypatch.setattr(migrate, "WATCH_POLL_SEC", 60)
+    watcher = migrate._Watcher(migrate.database_url(pg_database.url, from_env=False), 0)
+    event.listen(watcher._engine, "before_cursor_execute", lambda conn, cursor, sql, *rest: polls.append(sql))
+    try:
+        with watcher:
+            deadline = time.monotonic() + 30
+            while not polls:
+                assert time.monotonic() < deadline, "the watcher never polled"
+                time.sleep(0.02)
+    finally:
+        watcher.close()
+    assert len(polls) == 1 and "pg_blocking_pids" in polls[0], polls
+    assert probes == []
 
 
 def test_the_backup_window_and_a_running_pg_dump_mean_not_now(pg_live_shaped, tmp_path, monkeypatch):
@@ -1200,6 +1251,77 @@ def test_a_data_revision_needs_a_backup_newer_than_six_hours(pg_server, pg_datab
         assert _upgrade(other.url, allow_empty=True) == 0
         assert _upgrade(other.url, script_location=location, backup_root=five.parent) == 0
         assert _version(other.url) == ["0002_data"]
+
+
+def test_after_restore_skips_the_window_and_the_backup_guard_only(pg_server, pg_database, pg_live_shaped, tmp_path,
+                                                                   monkeypatch):
+    """upgrade --after-restore, which ops/restore_backup.sh runs on the backup it verified while the backups are
+    stopped (WP26-28): the backup window, the backup guard and the data revisions' 6 h rule do not hold; the pg_dump
+    check, the advisory lock, the gate, the rule for a database ahead of the tree and the refusal of an empty database
+    do."""
+    location = _tree(tmp_path, "tree", {"0002_data.py": DATA_REVISION})
+    seven = make_backup(tmp_path / "seven", age_h=7)
+    assert _upgrade(pg_database.url, allow_empty=True) == 0
+    assert _upgrade(pg_database.url, script_location=location, backup_root=seven.parent) == 75
+    lines = []
+    assert _upgrade(pg_database.url, lines, script_location=location, backup_root=seven.parent,
+                    after_restore=True) == 0, "\n".join(lines)
+    assert _version(pg_database.url) == ["0002_data"]
+    # A pre-stamp dump with no backup, through the restore's command line: refused at noon and inside the window
+    # without the flag, stamped after the gate with it.
+    no_backup = tmp_path / "no-backups"
+    no_backup.mkdir()
+    monkeypatch.setenv("RMP_BACKUP_ROOT", str(no_backup))
+    assert migrate.main(["upgrade", "--url", pg_live_shaped.url]) == 1
+    monkeypatch.setattr(migrate, "_utcnow", lambda: IN_THE_WINDOW)
+    assert migrate.main(["upgrade", "--url", pg_live_shaped.url]) == 75
+    assert _version(pg_live_shaped.url) is None
+    assert migrate.main(["upgrade", "--url", pg_live_shaped.url, "--after-restore"]) == 0
+    assert _version(pg_live_shaped.url) == [HEAD]
+    with pg_server.database(live_shaped=True) as other:
+        dump = create_engine(other.url, poolclass=NullPool, connect_args={"application_name": "pg_dump"}).connect()
+        try:
+            pid = dump.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            dump.commit()
+            lines = []
+            assert _upgrade(other.url, lines, after_restore=True) == 75
+        finally:
+            dump.close()
+        assert _result(lines)["error"] == f"not now: pg_dump is reading this database (pid {pid})"
+        monkeypatch.setattr(migrate, "LOCK_WAIT_SEC", 1)
+        monkeypatch.setattr(migrate, "LOCK_POLL_SEC", 0.2)
+        holder = _engine(other.url).connect()
+        try:
+            holder.exec_driver_sql(f"SELECT pg_advisory_lock({migrate.LOCK_KEY})")
+            holder.commit()
+            lines = []
+            assert _upgrade(other.url, lines, after_restore=True) == 75
+        finally:
+            holder.close()
+        assert _result(lines)["error"] == f"not now: another run holds the advisory lock {migrate.LOCK_KEY}"
+        assert _version(other.url) is None
+        _execute(other.url, "ALTER TABLE tasks ADD COLUMN wp26_extra integer")
+        lines = []
+        assert _upgrade(other.url, lines, after_restore=True) == 3
+        assert "migrate: gate: + column tasks.wp26_extra: integer" in lines
+        assert _version(other.url) is None
+    # A dump taken while a revision this checkout lacks was deployed: ahead, and without a column of head.json.
+    with pg_server.database() as ahead:
+        assert _upgrade(ahead.url, allow_empty=True) == 0
+        _execute(ahead.url, "UPDATE alembic_version SET version_num = '0099_from_a_later_tree'",
+                 "ALTER TABLE tasks DROP COLUMN priority")
+        lines = []
+        assert _upgrade(ahead.url, lines, after_restore=True) == 1
+        assert "migrate: lacking: column tasks.priority" in lines
+        assert _result(lines)["error"] == ("rmp_db is at 0099_from_a_later_tree, which this tree does not have, and "
+                                           "lacks what this tree needs")
+        assert _version(ahead.url) == ["0099_from_a_later_tree"]
+    with pg_server.database() as empty:
+        lines = []
+        assert _upgrade(empty.url, lines, after_restore=True) == 1
+        assert _result(lines)["error"] == ("rmp_db has no tables: an incomplete restore or a wrong URL; a new database "
+                                           "is built with --allow-empty")
+        assert _version(empty.url) is None
 
 
 def test_kind_of_reads_exactly_one_kind_line():

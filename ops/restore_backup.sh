@@ -7,9 +7,13 @@
 # Nothing may write to a store while it is replaced. The restore holds the code-reload lock, which a deploy and a code
 # reload take too, refuses while a deploy unit is active, and stops every writer first: the RMP timers and their runs,
 # rmp-code-watch, the gateway, rmp-api, rmp-worker and Temporal. rmp-qdrant keeps running for the Qdrant restore.
+# After the databases it brings a restored rmp_db to the checkout's schema (python -m app.db.migrate upgrade
+# --after-restore, in a transient unit with rmp's environment file), so that nothing starts on an older dump's schema;
+# when that step fails, or a signal ends the restore while it runs (systemd-run only starts the unit, so the restore
+# stops it), the rmp_db schema is a part not restored.
 # It starts what it stopped when every part was restored, or when it ends before its first database step. When a part
-# failed, or a signal ended it after that step and before its last, it starts nothing: rmp-api runs create_all on rmp_db
-# at start, so the operator starts the units once the stores are whole.
+# failed, or a signal ended it after that step and before its last, it starts nothing: rmp-api's loops write to rmp_db
+# as soon as it starts, so the operator starts the units once the stores are whole.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -26,12 +30,22 @@ PY="${RMP_PYTHON:-${RMP_ROOT}/venv/bin/python}"
 SETTINGS="${RMP_SETTINGS_PATH:-${RMP_ROOT}/settings.json}"
 BACKUP_ROOT="${RMP_BACKUP_ROOT:-${RMP_DATA}/backups}"
 LOCK_FILE="${RMP_CODE_RELOAD_LOCK:-/run/rmp-code-reload.lock}"
+# rmp's environment file, for the schema step's unit: systemd reads it, this script never does.
+RMP_ENV_FILE="${RMP_ENV_FILE:-/etc/rmp/rmp.env}"
+# The schema step: the checkout's wrapper on rmp_db as the transient unit rmp-restore-migrate. RERUN is the command as
+# the operator runs it again.
+MIGRATE=(systemd-run --wait --pipe --collect --quiet --unit=rmp-restore-migrate -p WorkingDirectory="${RMP_ROOT}"
+  -p Environment=PYTHONPATH="${RMP_ROOT}" -p EnvironmentFile="${RMP_ENV_FILE}"
+  "${PY}" -m app.db.migrate upgrade --after-restore)
+printf -v RERUN '%q ' "${MIGRATE[@]}"
+RERUN="${RERUN% }"
 FAILED=()
 TIMERS=()               # the active rmp-*.timer units, recorded before anything stops
 declare -A TRIGGERS=()  # the service each recorded timer triggers
 declare -A STOPPED=()   # every unit this restore stopped
 RUNNING=()              # of rmp-code-watch and openclaw-gateway, those that were running
 CHANGED=""              # set before the first database step: from then on a failed part leaves every unit stopped
+MIGRATING=""            # set while the schema step's unit runs, which a signal that ends the restore does not end
 DONE=""                 # set after the last step: an exit before it, by an error or any signal, is a failure
 
 if [[ ! -d "$SRC" ]]; then
@@ -138,25 +152,41 @@ finish() {
   local rc=$? unit
   # Neither a lost output nor a hang-up may end this before it starts what the restore stopped: a write to a terminal
   # that hung up fails (EIO), one to a `| tee` that died raises SIGPIPE, and the kernel sends a second HUP when the
-  # login shell exits. Ctrl-C and a kill still end it.
+  # login shell exits. Ctrl-C and a kill still end it, except after an interrupted schema step (below).
   set +e
   trap '' PIPE HUP
   local start=() not_started=()
   # Bash runs this trap with status 0 after a signal it does not trap: an exit before the last step fails either way.
   [[ -n "${DONE}" ]] || (( rc )) || rc=1
+  # A signal ended the restore during the schema step: it ended systemd-run, which only started the unit, so the
+  # wrapper runs on. Each revision is its own transaction: Postgres rolls back the one the stop cuts short. A second
+  # Ctrl-C or a kill would end the restore before its report, the rerun command included, so from here both are
+  # ignored, by systemctl too, until it exits: this branch starts nothing and always ends in the failed-part report and
+  # exit 1, and the unit's stop timeout bounds the stop.
+  if [[ -n "${MIGRATING}" ]]; then
+    trap '' INT TERM
+    systemctl stop rmp-restore-migrate.service
+    FAILED+=("rmp_db schema")
+    echo "rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it again: ${RERUN}" >&2
+  fi
   for unit in temporal rmp-api rmp-worker openclaw-gateway rmp-code-watch "${TIMERS[@]}"; do
     [[ -z "${STOPPED[${unit}]:-}" ]] || start+=("${unit}")
   done
   if [[ -n "${CHANGED}" ]] && (( rc != 0 || ${#FAILED[@]} )); then
     if (( ${#FAILED[@]} )); then
       echo "Restore INCOMPLETE: not restored: ${FAILED[*]}" >&2
+      # rmp_db's own restore failed, so its schema step never ran: a restore of it by hand needs that step too, in a
+      # checkout that has the step's wrapper.
+      if [[ " ${FAILED[*]} " == *" ${PART[rmp_db]} "* ]] && [[ -f "${RMP_ROOT}/app/db/migrate.py" ]]; then
+        echo "After rmp_db is restored again, bring it to the checkout's schema before starting anything: ${RERUN}" >&2
+      fi
     fi
     if (( rc != 0 )); then
       echo "Restore INCOMPLETE: it ended before its last step (exit ${rc})" >&2
     fi
     echo "Left stopped, because a store may be half restored: ${start[*]}" >&2
     echo "When the stores are whole, start them with: systemctl start ${start[*]}" >&2
-    echo "Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: each starts rmp-api, which runs create_all on rmp_db" >&2
+    echo "Do not start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole: each starts rmp-api, whose loops write to rmp_db as soon as it starts" >&2
     exit 1
   fi
   (( ${#start[@]} )) || exit "${rc}"
@@ -218,6 +248,23 @@ for db in rmp_db temporal temporal_visibility; do
     bash "${RMP_ROOT}/ops/restore_pg_database.sh" "${SRC}/${db}.dump" || FAILED+=("${PART[${db}]}")
   fi
 done
+
+# rmp_db at the checkout's schema before anything starts: no start of rmp-api brings an older dump up to date. The
+# checkout's wrapper runs in a transient unit that reads DATABASE_URL from rmp's environment file; it needs no lock
+# besides its own advisory lock, because the restore holds the code-reload lock. --after-restore skips only the backup
+# window and the backup checks: the database is the backup verified above, and the backups are stopped.
+if [[ -s "${SRC}/rmp_db.dump" && " ${FAILED[*]} " != *" ${PART[rmp_db]} "* ]] \
+    && [[ -f "${RMP_ROOT}/app/db/migrate.py" ]]; then
+  echo "Bringing rmp_db to the checkout's schema..."
+  MIGRATING=1
+  code=0
+  "${MIGRATE[@]}" || code=$?
+  MIGRATING=""
+  if (( code )); then
+    echo "rmp_db is not at the checkout's schema: the migrate: lines above say why, or, if there are none, journalctl -u rmp-restore-migrate does. Once the cause is fixed, run: ${RERUN}" >&2
+    FAILED+=("rmp_db schema")
+  fi
+fi
 
 # Qdrant: a full snapshot restores collection by collection into the running server.
 if [[ -f "${SRC}/qdrant-full.snapshot" ]]; then

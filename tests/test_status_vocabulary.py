@@ -177,8 +177,7 @@ def _python_files(*roots):
 
 
 def _parsed(*roots):
-    """(repo-relative path, tree) of every Python file under ``roots``; files that do not parse are skipped
-    (ops/migrate_task_registry_schema.py is bash)."""
+    """(repo-relative path, tree) of every Python file under ``roots``; a file that does not parse is skipped."""
     for path in _python_files(*roots):
         try:
             tree = ast.parse(path.read_text(), filename=str(path))

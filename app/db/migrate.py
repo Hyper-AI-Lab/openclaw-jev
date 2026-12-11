@@ -1,6 +1,7 @@
 """Schema migrations of rmp_db: Alembic on a frozen live baseline (specs/WP-26.md WP26-05; D-2, D-5, D-6, D-16, D-20).
 
-    python -m app.db.migrate upgrade [--url URL] [--allow-empty] [--skip-backup-check] [--timings] [--json]
+    python -m app.db.migrate upgrade [--url URL] [--allow-empty] [--skip-backup-check] [--after-restore] [--timings]
+                                     [--json]
     python -m app.db.migrate check [--url URL] [--allow-extension NAME]... [--json]
     python -m app.db.migrate current [--url URL] [--json]
     python -m app.db.migrate revision -m MESSAGE
@@ -21,9 +22,10 @@ the backup window), then by state:
 - ``behind``: each pending revision in a transaction of its own, printed as it commits (``migrate: committed``).
 A database with tables is written only outside 03:00-03:45 UTC, with no ``pg_dump`` session on it, and with a backup
 newer than 30 h without problems (6 h when a pending revision is a data revision); every write holds the session
-advisory lock 7052310001. A lock timeout or a deadlock is retried three more times. A run that reached the database
-reports its drift from ``head.json`` (``migrate: drift:``), and every ``upgrade`` ends with one ``migrate-result:``
-JSON line, on success and on failure.
+advisory lock 7052310001. ``--after-restore``, which only ops/restore_backup.sh passes, skips the window and the backup
+checks: the database is the backup that restore verified, and the restore has stopped the backups. A lock timeout or
+a deadlock is retried three more times. A run that reached the database reports its drift from ``head.json``
+(``migrate: drift:``), and every ``upgrade`` ends with one ``migrate-result:`` JSON line, on success and on failure.
 
 ``check`` reads the same, read-only, and says what ``upgrade`` would do; ``current`` prints the revision; ``revision``
 writes the next ``NNNN_<slug>.py`` from the template, chained on the head.
@@ -116,6 +118,7 @@ class _Context:
     location: Path
     allow_empty: bool = False
     skip_backup_check: bool = False
+    after_restore: bool = False
     allow_extensions: Sequence[str] = ()
     timings: bool = False
     result: Dict[str, object] = field(default_factory=lambda: {
@@ -156,7 +159,9 @@ def _engine(url: URL, *, read_only: bool, application_name: str = APPLICATION_NA
         options += " -c default_transaction_read_only=on"
     extra = {"isolation_level": "AUTOCOMMIT"} if autocommit else {}
     # hide_parameters: no error message carries a statement's values, which a data revision's can be.
-    return create_engine(url, poolclass=NullPool, hide_parameters=True,
+    # use_native_hstore off: RMP uses no hstore, and the dialect's probe of its OIDs at connect runs in a transaction
+    # before the isolation level is set, so the watcher's first connect was briefly idle in transaction.
+    return create_engine(url, poolclass=NullPool, hide_parameters=True, use_native_hstore=False,
                          connect_args={"application_name": application_name, "options": options}, **extra)
 
 
@@ -270,12 +275,14 @@ def _preflight(conn: Connection, ctx: _Context) -> _Preflight:
 
 
 def _guard(found: _Preflight, kinds: Dict[str, str], ctx: _Context) -> None:
-    """The production write guards of a database with tables (D-5): raises _Stop when it may not be written now."""
-    if found.in_window:
+    """The production write guards of a database with tables (D-5): raises _Stop when it may not be written now. After
+    a restore only the pg_dump check holds: the database is a copy of the backup the restore verified, and the restore
+    has stopped the backup timer and its service, so no newer backup can appear while it runs (WP26-28)."""
+    if found.in_window and not ctx.after_restore:
         raise _Stop(NOT_NOW, "not now: inside the backup window 03:00-03:45 UTC")
     if found.dumps:
         raise _Stop(NOT_NOW, f"not now: pg_dump is reading this database (pid {', '.join(map(str, found.dumps))})")
-    if ctx.skip_backup_check:
+    if ctx.skip_backup_check or ctx.after_restore:
         return
     if found.unreadable:
         raise _Stop(ERROR, f"no usable backup: {found.unreadable}")
@@ -373,7 +380,7 @@ def _report_drift(conn: Connection, ctx: _Context, allow: Sequence[str],
 
 def _unique_shape(definition: str) -> str:
     """A unique index's definition without its name: its table, method, key columns and predicate."""
-    return re.sub(r"^CREATE UNIQUE INDEX \S+ ON ", "CREATE UNIQUE INDEX ON ", definition)
+    return definition.partition(" ON ")[2]
 
 
 def _lacking(head: dict, live: dict) -> List[str]:
@@ -445,8 +452,8 @@ def _gate(conn: Connection, ctx: _Context) -> None:
 class _Watcher:
     """While a revision runs, a second session, read-only and in autocommit, polls for the sessions blocking the
     migration's backend and keeps the last set it saw: once a lock timeout has cancelled the statement, nothing
-    blocks it any more. Between polls it holds no transaction and no snapshot, which a CREATE INDEX CONCURRENTLY
-    would otherwise wait for."""
+    blocks it any more. Between polls it holds no transaction and no snapshot, which a concurrent index build would
+    otherwise wait for."""
 
     QUERY = text(
         "SELECT a.pid, a.application_name, a.state, a.backend_start, now() - a.xact_start AS transaction_age, "
@@ -645,16 +652,17 @@ def _current(conn: Connection, ctx: _Context) -> int:
 
 def run(url: Optional[str], *, command: str = "upgrade", script_location: Path = MIGRATIONS,
         backup_root: Optional[Path] = None, skip_backup_check: bool = False, allow_empty: bool = False,
-        url_from_env: bool = False, allow_extensions: Sequence[str] = (), timings: bool = False,
-        json_result: bool = False, now: Optional[datetime] = None, log: Callable[[str], None] = _print) -> int:
+        after_restore: bool = False, url_from_env: bool = False, allow_extensions: Sequence[str] = (),
+        timings: bool = False, json_result: bool = False, now: Optional[datetime] = None,
+        log: Callable[[str], None] = _print) -> int:
     """One run of ``command`` on the database at ``url``; its exit code. ``upgrade`` always ends with the
     ``migrate-result:`` line, ``check`` and ``current`` with ``json_result``. ``now`` is ``_utcnow()`` unless given."""
     if command not in COMMANDS:
         raise ValueError(f"unknown command {command!r}")
     ctx = _Context(log=log, now=(now or _utcnow()).astimezone(timezone.utc), location=Path(script_location),
                  root=Path(backup_root) if backup_root is not None else backup_manifest.default_root(),
-                 allow_empty=allow_empty, skip_backup_check=skip_backup_check, allow_extensions=allow_extensions,
-                 timings=timings)
+                 allow_empty=allow_empty, skip_backup_check=skip_backup_check, after_restore=after_restore,
+                 allow_extensions=allow_extensions, timings=timings)
     code = ERROR
     try:
         try:
@@ -722,6 +730,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                      help="build a database without tables from the baseline up (a new install)")
     commands["upgrade"].add_argument("--skip-backup-check", action="store_true",
                                      help="write without a recent backup (only a scratch copy, the rehearsal)")
+    commands["upgrade"].add_argument("--after-restore", action="store_true",
+                                     help="write in the backup window and without a recent backup (only "
+                                          "ops/restore_backup.sh, on the backup it restored)")
     commands["upgrade"].add_argument("--timings", action="store_true", help="print each applied revision's seconds")
     commands["check"].add_argument("--allow-extension", action="append", default=[], metavar="NAME",
                                    help="allow this extension in the gate and the drift (repeatable)")
@@ -739,6 +750,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return run(url, command=args.command, url_from_env=args.url is None,
                allow_empty=getattr(args, "allow_empty", False),
                skip_backup_check=getattr(args, "skip_backup_check", False),
+               after_restore=getattr(args, "after_restore", False),
                allow_extensions=getattr(args, "allow_extension", ()), timings=getattr(args, "timings", False),
                json_result=args.json)
 

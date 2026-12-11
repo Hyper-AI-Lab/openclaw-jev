@@ -110,6 +110,12 @@ cd openclaw-jev
 python3 -m venv venv && source venv/bin/activate
 pip install --require-hashes -r requirements-dev.txt
 
+# Create the database schema before the first start with
+# venv/bin/python -m app.db.migrate upgrade --allow-empty, and bring it up to date
+# after an upgrade by hand with venv/bin/python -m app.db.migrate upgrade (both read
+# DATABASE_URL, which must name rmp_db). The API creates no tables. Until WP-26
+# batch 6 is deployed, no PR changes the database schema (ordering rule 44).
+
 cp settings.example.json settings.json
 # Set api_key, production.slack_owner_user_id, vector_memory, task_registry and jev.
 

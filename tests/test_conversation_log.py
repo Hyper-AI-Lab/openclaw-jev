@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from app import config
-from app.db import database
 from app.db.models import Base, DeepIngestJob, Task, TaskMessage
 from app.llm import openai_direct
 from app.task_registry import messages
@@ -65,13 +64,16 @@ async def test_a_message_keeps_its_kind_session_and_only_meaningful_metadata(ses
     assert (row.kind, row.session_key, row.meta) == ("request", None, None)
 
 
-def test_migrations_add_the_log_columns_and_deep_memory_text_search():
-    ddl = "\n".join(database._MIGRATIONS)
-    for column in ("kind VARCHAR", "session_key VARCHAR", "meta JSON"):
-        assert f"ALTER TABLE task_messages ADD COLUMN IF NOT EXISTS {column}" in ddl
-    for index in ("ix_dm_chunks_fts", "ix_dm_sections_fts", "ix_dm_documents_fts"):
-        assert f"CREATE INDEX IF NOT EXISTS {index}" in ddl
-    assert all("IF NOT EXISTS" in stmt for stmt in database._MIGRATIONS[-8:])
+def test_the_head_schema_has_the_log_columns_and_deep_memory_text_search():
+    # head.json is what the head revision builds; test_head_json_is_what_head_builds proves it on Postgres.
+    head = json.loads((Path(__file__).resolve().parents[1] / "app" / "db" / "migrations" / "head.json").read_text())
+    columns = {row["column"]: row["type"] for row in head["columns"] if row["table"] == "task_messages"}
+    assert {name: columns.get(name) for name in ("kind", "session_key", "meta")} == {
+        "kind": "character varying", "session_key": "character varying", "meta": "json"}
+    indexes = {row["name"]: row["definition"] for row in head["indexes"]}
+    for name, table in (("ix_dm_chunks_fts", "dm_chunks"), ("ix_dm_sections_fts", "dm_sections"),
+                        ("ix_dm_documents_fts", "dm_documents")):
+        assert f"ON public.{table} USING gin (to_tsvector('english'::regconfig, " in indexes.get(name, ""), name
 
 
 def test_deep_memory_settings_merge_over_defaults(tmp_path, monkeypatch):
