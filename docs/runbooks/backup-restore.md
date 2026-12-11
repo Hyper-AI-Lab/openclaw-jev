@@ -98,7 +98,7 @@ The script does the following:
 
 **If a part fails** after the first database step, or a signal ends the restore after that step and before its last (Ctrl-C, a `kill`, or an SSH session that hangs up), the restore starts nothing, because a store may be half restored: rmp-api's loops write to `rmp_db` as soon as it starts, and the watchdog would restart Temporal on a partial database. It exits non-zero and prints:
 - `Restore INCOMPLETE: not restored: …` for a failed part, and `Restore INCOMPLETE: it ended before its last step` when a signal ended it;
-- when the failed part is `postgres`, `rmp_db`'s own restore, the schema step's command: `After rmp_db is restored again, bring it to the checkout's schema before starting anything: …`;
+- when the failed part is `postgres`, `rmp_db`'s own restore, and the checkout has `app/db/migrate.py`, the schema step's command: `After rmp_db is restored again, bring it to the checkout's schema before starting anything: …`;
 - the units it left stopped, and the one `systemctl start` command that starts them in order;
 - a warning not to start rmp-api, rmp-worker or openclaw-gateway, run a deploy or reboot before the stores are whole.
 

@@ -175,8 +175,9 @@ finish() {
   if [[ -n "${CHANGED}" ]] && (( rc != 0 || ${#FAILED[@]} )); then
     if (( ${#FAILED[@]} )); then
       echo "Restore INCOMPLETE: not restored: ${FAILED[*]}" >&2
-      # rmp_db's own restore failed, so its schema step never ran: a restore of it by hand needs that step too.
-      if [[ " ${FAILED[*]} " == *" ${PART[rmp_db]} "* ]]; then
+      # rmp_db's own restore failed, so its schema step never ran: a restore of it by hand needs that step too, in a
+      # checkout that has the step's wrapper.
+      if [[ " ${FAILED[*]} " == *" ${PART[rmp_db]} "* ]] && [[ -f "${RMP_ROOT}/app/db/migrate.py" ]]; then
         echo "After rmp_db is restored again, bring it to the checkout's schema before starting anything: ${RERUN}" >&2
       fi
     fi

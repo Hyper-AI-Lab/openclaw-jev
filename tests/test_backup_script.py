@@ -1380,6 +1380,10 @@ def test_no_schema_step_when_rmp_db_was_not_restored(host):
     # A restore of rmp_db by hand, which the runbook's failed-part paragraph names, needs the step too.
     assert ("Restore INCOMPLETE: not restored: postgres\nAfter rmp_db is restored again, bring it to the checkout's "
             "schema before starting anything: " + " ".join(["systemd-run", *MIGRATE]) + "\n") in result.stderr
+    # Where the step could run: a checkout without the wrapper names no command it cannot run.
+    result = host.restore(dest, RMP_ROOT=str(checkout), FAKE_PGRESTORE_FAIL="rmp_db")
+    assert result.returncode == 1 and "Restore INCOMPLETE: not restored: postgres\n" in result.stderr
+    assert host.log("systemd-run.log") == [] and "After rmp_db is restored again" not in result.stderr
 
 
 def test_a_signal_during_the_schema_step_stops_it(host):
