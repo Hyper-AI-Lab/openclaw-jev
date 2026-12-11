@@ -1452,6 +1452,9 @@ def test_a_second_signal_cannot_cut_the_report_of_a_stopped_schema_step(host, si
     [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
     assert [argv for _, argv, _ in calls[step + 1:]] == [["stop", "rmp-restore-migrate.service"]]
     assert _verbs(host, "stop") == [*STOPS, "rmp-restore-migrate.service"] and _verbs(host, "start") == []
+    # The held stop ran to its end: systemctl ignored the second signal as well, so the stop is PID 1's job.
+    stopped = host.state / "units" / "rmp-restore-migrate.service"
+    assert stopped.is_file() and stopped.read_text() == "inactive"
     units = " ".join(STARTS)
     # The whole report of a stopped step, as when no second signal comes.
     assert output.endswith(
