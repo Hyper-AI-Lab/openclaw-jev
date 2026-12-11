@@ -1364,6 +1364,12 @@ def test_no_schema_step_when_rmp_db_was_not_restored(host):
     assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
     assert len(host.log("sudo.log")) == 2 and host.log("systemd-run.log") == []
     assert "Bringing rmp_db" not in result.stdout
+    # Nor did an empty one, which the database loop skips.
+    (without / "rmp_db.dump").touch()
+    result = host.restore(without)
+    assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
+    assert len(host.log("sudo.log")) == 2 and host.log("systemd-run.log") == []
+    assert "Bringing rmp_db" not in result.stdout
     # Another database's failure does not keep the step from a restored rmp_db.
     result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="temporal")
     assert result.returncode == 1 and [record["argv"] for record in host.log("systemd-run.log")] == [MIGRATE]
