@@ -862,6 +862,28 @@ def test_a_database_ahead_with_only_index_and_default_differences_is_skipped(pg_
         "migrate: drift:")]
 
 
+def test_an_ahead_database_keeps_a_unique_index_under_any_name_but_not_as_a_non_unique_one(pg_database):
+    # A unique index of head.json is there when a valid unique index has its table, method, key columns and
+    # predicate (D-6), whatever its name: pg_get_indexdef quotes one with a space.
+    assert _upgrade(pg_database.url, allow_empty=True) == 0
+    _execute(pg_database.url,
+             "UPDATE alembic_version SET version_num = '0099_from_a_later_tree'",
+             "DROP INDEX ix_side_effect_idempotency",
+             "DROP INDEX ix_side_effect_receipts_idempotency_key",
+             'CREATE UNIQUE INDEX "twin with space" ON side_effect_receipts (idempotency_key)')
+    lines = []
+    assert _upgrade(pg_database.url, lines) == 0, "\n".join(lines)
+    assert not [line for line in lines if line.startswith("migrate: lacking:")]
+    _execute(pg_database.url,
+             'DROP INDEX "twin with space"',
+             'CREATE INDEX "twin with space" ON side_effect_receipts (idempotency_key)')
+    lines = []
+    assert _upgrade(pg_database.url, lines) == 1
+    assert [line for line in lines if line.startswith("migrate: lacking:")] == [
+        f"migrate: lacking: unique index {name}: CREATE UNIQUE INDEX {name} ON public.side_effect_receipts USING btree "
+        "(idempotency_key)" for name in ("ix_side_effect_idempotency", "ix_side_effect_receipts_idempotency_key")]
+
+
 @pytest.mark.parametrize("sibling, database_change, lacked", [
     ({"0002_s.py": _revision("0002_s", HEAD, 'op.execute("ALTER TABLE tasks ADD CONSTRAINT wp26_priority_check '
                                              'CHECK (priority >= 0) NOT VALID")')},
