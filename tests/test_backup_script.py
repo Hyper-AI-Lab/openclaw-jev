@@ -1338,6 +1338,25 @@ def test_a_failed_schema_step_leaves_every_unit_stopped(host):
 
 def test_no_schema_step_when_rmp_db_was_not_restored(host):
     _, dest, _, _ = host.run()
+    # The restores that complete come first: a failed one leaves every unit stopped, and a later run starts only what
+    # it stopped itself. A checkout without the wrapper: rmp_db is restored, and there is nothing to run.
+    checkout = host.tmp / "checkout"
+    for part in ("app", "ops"):
+        shutil.copytree(REPO / part, checkout / part, ignore=shutil.ignore_patterns("__pycache__"))
+    (checkout / "app" / "db" / "migrate.py").unlink()
+    result = host.restore(dest, RMP_ROOT=str(checkout))
+    assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
+    assert len(host.log("sudo.log")) == 3 and host.log("systemd-run.log") == []
+    assert "Bringing rmp_db" not in result.stdout
+    # A backup without rmp_db's dump never replaced rmp_db: the step, which skips the backup guard because the
+    # database is the verified backup, would write to the database as it was.
+    without = host.tmp / "without-rmp_db"
+    shutil.copytree(dest, without)
+    (without / "rmp_db.dump").unlink()
+    result = host.restore(without)
+    assert result.returncode == 0 and "Restore complete." in result.stdout, result.stdout + result.stderr
+    assert len(host.log("sudo.log")) == 2 and host.log("systemd-run.log") == []
+    assert "Bringing rmp_db" not in result.stdout
     # Another database's failure does not keep the step from a restored rmp_db.
     result = host.restore(dest, RMP_ENV_FILE=None, FAKE_PGRESTORE_FAIL="temporal")
     assert result.returncode == 1 and [record["argv"] for record in host.log("systemd-run.log")] == [MIGRATE]
