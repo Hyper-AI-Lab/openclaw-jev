@@ -9,7 +9,8 @@
 # rmp-code-watch, the gateway, rmp-api, rmp-worker and Temporal. rmp-qdrant keeps running for the Qdrant restore.
 # After the databases it brings a restored rmp_db to the checkout's schema (python -m app.db.migrate upgrade
 # --after-restore, in a transient unit with rmp's environment file), so that nothing starts on an older dump's schema;
-# when that step fails, the rmp_db schema is a part not restored.
+# when that step fails, or a signal ends the restore while it runs (systemd-run only starts the unit, so the restore
+# stops it), the rmp_db schema is a part not restored.
 # It starts what it stopped when every part was restored, or when it ends before its first database step. When a part
 # failed, or a signal ended it after that step and before its last, it starts nothing: rmp-api's loops write to rmp_db
 # as soon as it starts, so the operator starts the units once the stores are whole.
@@ -31,12 +32,20 @@ BACKUP_ROOT="${RMP_BACKUP_ROOT:-${RMP_DATA}/backups}"
 LOCK_FILE="${RMP_CODE_RELOAD_LOCK:-/run/rmp-code-reload.lock}"
 # rmp's environment file, for the schema step's unit: systemd reads it, this script never does.
 RMP_ENV_FILE="${RMP_ENV_FILE:-/etc/rmp/rmp.env}"
+# The schema step: the checkout's wrapper on rmp_db as the transient unit rmp-restore-migrate. RERUN is the command as
+# the operator runs it again.
+MIGRATE=(systemd-run --wait --pipe --collect --quiet --unit=rmp-restore-migrate -p WorkingDirectory="${RMP_ROOT}"
+  -p Environment=PYTHONPATH="${RMP_ROOT}" -p EnvironmentFile="${RMP_ENV_FILE}"
+  "${PY}" -m app.db.migrate upgrade --after-restore)
+printf -v RERUN '%q ' "${MIGRATE[@]}"
+RERUN="${RERUN% }"
 FAILED=()
 TIMERS=()               # the active rmp-*.timer units, recorded before anything stops
 declare -A TRIGGERS=()  # the service each recorded timer triggers
 declare -A STOPPED=()   # every unit this restore stopped
 RUNNING=()              # of rmp-code-watch and openclaw-gateway, those that were running
 CHANGED=""              # set before the first database step: from then on a failed part leaves every unit stopped
+MIGRATING=""            # set while the schema step's unit runs, which a signal that ends the restore does not end
 DONE=""                 # set after the last step: an exit before it, by an error or any signal, is a failure
 
 if [[ ! -d "$SRC" ]]; then
@@ -149,6 +158,13 @@ finish() {
   local start=() not_started=()
   # Bash runs this trap with status 0 after a signal it does not trap: an exit before the last step fails either way.
   [[ -n "${DONE}" ]] || (( rc )) || rc=1
+  # A signal ended the restore during the schema step: it ended systemd-run, which only started the unit, so the
+  # wrapper runs on. Each revision is its own transaction: Postgres rolls back the one the stop cuts short.
+  if [[ -n "${MIGRATING}" ]]; then
+    systemctl stop rmp-restore-migrate.service
+    FAILED+=("rmp_db schema")
+    echo "rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it again: ${RERUN}" >&2
+  fi
   for unit in temporal rmp-api rmp-worker openclaw-gateway rmp-code-watch "${TIMERS[@]}"; do
     [[ -z "${STOPPED[${unit}]:-}" ]] || start+=("${unit}")
   done
@@ -231,12 +247,12 @@ done
 if [[ -s "${SRC}/rmp_db.dump" && " ${FAILED[*]} " != *" ${PART[rmp_db]} "* ]] \
     && [[ -f "${RMP_ROOT}/app/db/migrate.py" ]]; then
   echo "Bringing rmp_db to the checkout's schema..."
-  MIGRATE=(systemd-run --wait --pipe --collect --quiet --unit=rmp-restore-migrate -p WorkingDirectory="${RMP_ROOT}"
-    -p Environment=PYTHONPATH="${RMP_ROOT}" -p EnvironmentFile="${RMP_ENV_FILE}"
-    "${PY}" -m app.db.migrate upgrade --after-restore)
-  if ! "${MIGRATE[@]}"; then
-    printf -v rerun '%q ' "${MIGRATE[@]}"
-    echo "rmp_db is not at the checkout's schema: the migrate: lines above say why. Once the cause is fixed, run: ${rerun% }" >&2
+  MIGRATING=1
+  code=0
+  "${MIGRATE[@]}" || code=$?
+  MIGRATING=""
+  if (( code )); then
+    echo "rmp_db is not at the checkout's schema: the migrate: lines above say why. Once the cause is fixed, run: ${RERUN}" >&2
     FAILED+=("rmp_db schema")
   fi
 fi

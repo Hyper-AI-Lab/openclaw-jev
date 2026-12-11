@@ -23,6 +23,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from signal import SIGINT, SIGKILL
 
 import pytest
 
@@ -300,10 +301,14 @@ if os.environ.get("FAKE_RESTIC_FAIL") == sys.argv[1]:
 
 FAKE_SYSTEMD_RUN = r'''#!/usr/bin/env python3
 """systemd-run, as the restore's schema step runs the migration wrapper: each call's argv is recorded in
-${FAKE_STATE}/systemd-run.log. FAKE_MIGRATE_EXIT=<n> ends it with that status, after a line as the wrapper's own."""
-import json, os, sys, time
+${FAKE_STATE}/systemd-run.log. FAKE_MIGRATE_EXIT=<n> ends it with that status, after a line as the wrapper's own.
+FAKE_MIGRATE_WAIT=1 keeps it waiting for its unit until a signal ends it, which SIGINT does at once."""
+import json, os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 with open(os.path.join(os.environ["FAKE_STATE"], "systemd-run.log"), "a") as log:
     log.write(json.dumps({"t": time.monotonic_ns(), "argv": sys.argv[1:]}) + "\n")
+while os.environ.get("FAKE_MIGRATE_WAIT") == "1":
+    signal.pause()
 code = int(os.environ.get("FAKE_MIGRATE_EXIT") or 0)
 if code:
     print("migrate: the gate refused: rmp_db differs from baseline.json as listed; nothing was written")
@@ -421,10 +426,12 @@ def host(tmp_path):
     def restore(src, answer="y\n", **extra):
         return run(RESTORE, str(src), answer=answer, **extra)[0]
 
-    def spawn(src, output, **extra):
-        """The restore running, its stdin a pipe the test writes, its stdout and stderr both going to ``output``."""
+    def spawn(src, output, new_session=False, **extra):
+        """The restore running, its stdin a pipe the test writes, its stdout and stderr both going to ``output``.
+        With ``new_session`` it leads a process group of its own, which a test signals as a terminal's Ctrl-C does."""
         return subprocess.Popen(["bash", str(RESTORE), str(src)], env=prepared(RESTORE, extra), cwd=tmp_path,
-                                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+                                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=new_session)
 
     def log(name):
         path = state / name
@@ -1334,6 +1341,40 @@ def test_no_schema_step_when_rmp_db_was_not_restored(host):
     result = host.restore(dest, FAKE_PGRESTORE_FAIL="rmp_db")
     assert result.returncode == 1 and "Restore INCOMPLETE: not restored: postgres\n" in result.stderr
     assert host.log("systemd-run.log") == [] and "Bringing rmp_db" not in result.stdout
+
+
+def test_a_signal_during_the_schema_step_stops_it(host):
+    """systemd-run --wait only starts the transient unit: a Ctrl-C ends systemd-run and the restore, while the wrapper
+    runs on. The restore stops the unit, and the schema is a part not restored."""
+    _, dest, _, _ = host.run()
+    out = host.tmp / "restore.out"
+    with open(out, "wb") as output:
+        restore = host.spawn(dest, output, new_session=True, RMP_ENV_FILE=None, FAKE_MIGRATE_WAIT="1")
+    try:
+        restore.stdin.write(b"y\n")
+        restore.stdin.close()
+        deadline = time.monotonic() + 120
+        while not host.log("systemd-run.log"):
+            assert time.monotonic() < deadline and restore.poll() is None, out.read_text()
+            time.sleep(0.05)
+        # A terminal's Ctrl-C reaches its whole foreground process group: the restore and systemd-run alike.
+        os.killpg(restore.pid, SIGINT)
+        assert restore.wait(timeout=300) == 1, out.read_text()
+    finally:
+        if restore.poll() is None:
+            os.killpg(restore.pid, SIGKILL)
+            restore.wait()
+    output = out.read_text()
+    calls = _in_order(host)
+    [step] = [i for i, (tool, _, _) in enumerate(calls) if tool == "systemd-run"]
+    assert [argv for _, argv, _ in calls[step + 1:]] == [["stop", "rmp-restore-migrate.service"]]
+    assert _verbs(host, "stop") == [*STOPS, "rmp-restore-migrate.service"] and _verbs(host, "start") == []
+    assert ("rmp_db may not be at the checkout's schema: the schema step was stopped. Before starting anything, run it "
+            "again: " + " ".join(["systemd-run", *MIGRATE]) + "\n") in output
+    assert "Restore INCOMPLETE: not restored: rmp_db schema\n" in output
+    assert "Restore INCOMPLETE: it ended before its last step (exit 130)\n" in output
+    assert f"When the stores are whole, start them with: systemctl start {' '.join(STARTS)}\n" in output
+    assert "Restoring Qdrant collections..." not in output and "Restore complete." not in output
 
 
 @pytest.mark.parametrize("signal, status", [("HUP", "129"), ("INT", "130"), ("TERM", "143"), ("USR1", "1")])
