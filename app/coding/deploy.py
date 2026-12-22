@@ -17,6 +17,13 @@ idle count until the units started, stops the affected units, the API first with
 venv link at the new venv, fast-forwards the live ``main`` to GitHub's, reconciles the mirrors in full, applies
 OpenClaw's model policy and dist patches when they changed and starts the units again, then checks health, readiness
 (like with like: only a check that passed before can fail it) and a canary.
+Before the units stop, it brings rmp_db to the head's schema with the head's migrations (``app.db.migrate``), under the
+lock, after the final idle count; a migration that cannot run now makes the run wait, and one that fails is an error
+before the change. When the head adds or edits revision files this run has not applied, the run waits, before it takes
+the lock and before it builds or copies a venv, out the backup window, for a backup newer than 28 h without problems,
+and, for a data revision, for one newer than 4 h; a head that only deletes revision files waits for none of these. An
+approved change of Aura's that touches the revisions or the tools that apply and judge them is blocked before it lands.
+Every result but deployed and rolled_back, which have their own sentence, says where a step of this run moved rmp_db.
 It never installs a unit file; the result names the changed ones. On failure it reverts the live ``main`` the same
 way at once, the tree first and the venv after, then OpenClaw's dist and policy, lands the revert on GitHub as a pull
 request of its own whatever that window did, then checks health again. Each phase is written to the run's state as
@@ -877,7 +884,7 @@ def abort_run(task_id: str) -> str:
     Under the launch lock, taken blocking so it waits out a launch, it stops the run's unit, then reads its phase. A
     run still ``queued`` or ``landed`` has changed nothing but rmp_db, if a migration step of it ran: it ends
     ``failed`` in ``result.json``, which names that move, and its state is removed; for GitHub's main, ``NOT_RETRIED``
-    then keeps the watcher from queueing that head again. A run in a later phase keeps its state, and the next idle pass
+    then keeps the watcher from queueing that head again. A run past ``landed`` keeps its state, and the next idle pass
     resumes it. What it did, in a sentence."""
     if not RUNS_DIR.is_dir():
         return f"There is no deploy run of {task_id}; nothing was done."

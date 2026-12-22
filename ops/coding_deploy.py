@@ -5,16 +5,16 @@ Started by the launcher (``app.coding.deploy.next_deploy``) with the spec of a q
 directory: a reviewed job's approved commit, queued by the coding workflow's deploy activity, or a commit of
 GitHub's main that CI passed, queued by RMP's watcher (``aura-deploy-main``). It runs
 ``app.coding.deploy.self_deploy``, which takes the code-reload lock within ``LOCK_WAIT_SEC`` once its slow work is
-done, and records the result under that lock; when the lock stays held or Aura is busy at the final check, it records
-nothing and the run stays queued. A result reached before the lock (unchanged, blocked, failed) is recorded under the
-lock taken at once, or the run waits. A run Aura still keeps busy two hours after it was queued is launched with
-``--postpone`` and records ``postponed`` under the lock, taken at once or not at all. Each launch first prints which
-launch of the run it is, then checks in; the run's launches share one log, ``deploy.log``. An error or ``SIGTERM``
-before the change is retried by the next launch, at most three times; one from ``applying`` on leaves the run to be
-resumed from its phase. After a result, a reviewed job gets a fresh run of its workflow, which sends Aura's judged
-reply on the new code; a deploy of GitHub's main sends Kirill a note with its pull requests' links when it did not go
-live (rolled back, blocked, failed, postponed), when it changed files under ``ops/systemd/``, which it never installs,
-or when readiness checks it added or tightened fail on this host, which do not count against it.
+done, and records the result under that lock; when the lock stays held, Aura is busy at the final check or a migration
+may not run yet, it records nothing and the run stays queued. A result reached before the lock (unchanged, blocked,
+failed) is recorded under the lock taken at once, or the run waits. A run Aura still keeps busy two hours after it was
+queued is launched with ``--postpone`` and records ``postponed`` under the lock, taken at once or not at all. Each
+launch first prints which launch of the run it is, then checks in; the run's launches share one log, ``deploy.log``. An
+error or ``SIGTERM`` before the change is retried by the next launch, at most three times; one from ``applying`` on
+leaves the run to be resumed from its phase. After a result, a reviewed job gets a fresh run of its workflow, which
+sends Aura's judged reply on the new code; a deploy of GitHub's main sends Kirill a note with its pull requests' links
+when it did not go live (rolled back, blocked, failed, postponed), when it changed files under ``ops/systemd/``, which
+it never installs, or when readiness checks it added or tightened fail on this host, which do not count against it.
 """
 import asyncio
 import fcntl
