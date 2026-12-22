@@ -9,23 +9,31 @@ import fcntl
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
+import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from alembic.script import ScriptDirectory
 
 from app.coding import deploy, units, venvs, verify, workspace
 from app.db import migrate
 from app.production import backup_manifest, canary_sentinel
 from tests.backup_fixture import NOON, make_backup
+
+# The end-to-end tests of the migration step, at the end, run on its throwaway server.
+pytest_plugins = ["tests.postgres_fixture"]
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = {"app/a.py": "A = 1\n", "worker.py": "W = 1\n", "requirements.txt": "x==1\n", "plugins/p/index.js": "v1\n",
@@ -5796,3 +5804,164 @@ def test_a_postponed_run_names_what_it_waited_for(repos, monkeypatch):
     assert goes_on(repos, the_spec)
     assert unit.main(str(deploy.spec_file(task)), postpone=True) == 1
     assert result_of(task)["summary"].endswith("so nothing was deployed; main is unchanged.")
+
+
+HEAD_REVISION = ScriptDirectory(str(ROOT / "app" / "db" / "migrations")).get_current_head()
+
+
+class RealStepHost(FakeHost):
+    """Its migration step is the host's own: the head's wrapper in a process of its own."""
+
+    migrate = deploy.Host.migrate
+
+
+@pytest.fixture
+def real_step(repos, pg_server, pg_database, monkeypatch):
+    """The migration step for real, in the deploy unit: this repository's wrapper, on main of the test repository,
+    run by this interpreter on a database of its own, which is at the head's revision. ``ships`` queues a change of
+    GitHub's main, ``launch`` runs the unit on it, and ``live`` reads the database's revision and the test revisions'
+    columns. The wrapper's copy is pinned at NOON, as the deploy's clock is, and to the test database's name: the live
+    one's is a name no test server uses."""
+    unit, seen = deploy_unit(monkeypatch)
+    app = {path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (ROOT / "app").rglob("*")
+           if path.is_file() and "__pycache__" not in path.parts}
+    for line, pinned in (('LIVE_DATABASE = "rmp_db"', f'LIVE_DATABASE = "{pg_database.name}"'),
+                         ("return datetime.now(timezone.utc)", f'return datetime.fromisoformat("{NOON.isoformat()}")')):
+        assert app["app/db/migrate.py"].count(line) == 1
+        app["app/db/migrate.py"] = app["app/db/migrate.py"].replace(line, pinned)
+    write(repos.live, app)
+    commit(repos.live, "the application")
+    git(repos.live, "push", "-q", "origin", "main")
+    shutil.rmtree(repos.link)
+    repos.link.symlink_to(sys.prefix)
+    assert migrate.run(pg_database.url, allow_empty=True, log=lambda line: None) == 0
+    monkeypatch.setenv("DATABASE_URL", pg_database.async_url)
+    monkeypatch.setattr(deploy, "Host", lambda: RealStepHost(repos.live))
+
+    def ships(files, deletes=()):
+        head = repos.change(files, deletes)
+        git(repos.live, "push", "-q", "origin", f"{head}:refs/heads/main")
+        deploy.queue(main_spec(head))
+
+    def live():
+        with closing(pg_server.connect(pg_database.name)) as conn, conn.cursor() as cur:
+            cur.execute("SELECT version_num FROM alembic_version")
+            [(revision,)] = cur.fetchall()
+            cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'tasks' "
+                        "AND column_name LIKE 'c900%' ORDER BY 1")
+            return revision, [name for name, in cur.fetchall()]
+
+    return SimpleNamespace(ships=ships, live=live, launch=lambda: unit.main(str(deploy.spec_file(deploy.MAIN))))
+
+
+def real_revision(revision, parent, first=""):
+    """The file of a revision that runs ``first``, then adds the column c<revision> to tasks."""
+    return {f"{VERSIONS}/{revision}.py": f'''"""A revision of the test's own."""
+import os
+import signal
+import time
+
+import sqlalchemy as sa
+from alembic import op
+
+revision = "{revision}"
+down_revision = "{parent}"
+KIND = "schema"
+
+
+def upgrade():
+    {first}op.add_column("tasks", sa.Column("c{revision}", sa.Integer()))
+'''}
+
+
+def test_a_real_step_brings_a_real_database_to_the_heads_schema(real_step, capsys):
+    # At head the wrapper writes nothing, and the deploy has nothing to say of it.
+    real_step.ships({"app/a.py": "A = 2\n"})
+    assert real_step.launch() == 0
+    out, result = capsys.readouterr().out, result_of(deploy.MAIN)
+    assert result["schema"] == {"state": "at_head", "from": HEAD_REVISION, "to": HEAD_REVISION, "applied": [],
+                                "drift": [], "error": None} and "rmp_db" not in result["summary"]
+    for line in (f"migrate: state at_head {HEAD_REVISION}", "migrate: no drift from head.json",
+                 "migrate: preflight: newest backup 20261112T110000Z, 1.0 h old, no problems",
+                 f"migrate-result: {json.dumps(result['schema'])}"):
+        assert f"Z {line}\n" in out
+
+    # A pending revision is written, and the result names the move and the drift from a head.json without it.
+    real_step.ships(real_revision("9001_added", HEAD_REVISION))
+    assert real_step.launch() == 0
+    result = result_of(deploy.MAIN)
+    [[_, seconds]] = result["schema"]["applied"]
+    assert result["schema"] == {"state": "behind", "from": HEAD_REVISION, "to": "9001_added",
+                                "applied": [["9001_added", seconds]],
+                                "drift": ["+ column tasks.c9001_added: integer"], "error": None}
+    drift = " rmp_db differs from the head's head.json in 1 way (the migrate: drift: lines in deploy.log)."
+    assert result["summary"].endswith(f" rmp_db moved from {HEAD_REVISION} to 9001_added before the switch "
+                                      f"(1 revision, {seconds:.1f} s).{drift}")
+    assert real_step.live() == ("9001_added", ["c9001_added"])
+
+    # Its revert finds the database ahead, and leaves it there.
+    real_step.ships({}, deletes=[f"{VERSIONS}/9001_added.py"])
+    assert real_step.launch() == 0
+    result = result_of(deploy.MAIN)
+    assert (result["schema"]["state"], result["schema"]["to"], result["schema"]["applied"]) == ("ahead", "9001_added", [])
+    assert result["summary"].endswith(
+        f" rmp_db is at 9001_added, which this tree does not have; no revision ran.{drift}")
+    assert real_step.live() == ("9001_added", ["c9001_added"])
+
+
+def test_a_real_step_that_is_killed_is_dead_and_keeps_its_commits(repos, real_step, monkeypatch):
+    steps = []
+
+    class Process(subprocess.Popen):
+        """Any process; a migration step's is kept in ``steps``."""
+
+        def __init__(self, args, *rest, **options):
+            super().__init__(args, *rest, **options)
+            if "app.db.migrate" in args:
+                steps.append(self)
+
+    def hangs_once(marker, *before):
+        """Statements that run ``before`` and hang, the first time only."""
+        marker = str(repos.tmp / marker)
+        lines = [f"open({marker!r}, 'w').close()", *before, "time.sleep(60)"]
+        return "".join([f"if not os.path.exists({marker!r}):\n", *(f"        {line}\n" for line in lines), "    "])
+
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    # Each hangs in its own transaction, once the revision before it committed; 9002 has the unit stopped meanwhile.
+    real_step.ships({**real_revision("9001_quick", HEAD_REVISION),
+                     **real_revision("9002_stopped", "9001_quick",
+                                     hangs_once("stopped", "os.kill(os.getppid(), signal.SIGTERM)")),
+                     **real_revision("9003_hung", "9002_stopped", hangs_once("hung"))})
+
+    def position():
+        run = state(deploy.MAIN)
+        return {**{key: run[key] for key in ("phase", "attempt", "last_error")}, "error": run["schema"]["error"],
+                "from": run["schema"]["from"], "to": run["schema"]["to"],
+                "applied": [revision for revision, _ in run["schema"]["applied"]]}
+
+    started = time.monotonic()
+    assert real_step.launch() == 1
+    took = time.monotonic() - started
+    assert steps[0].returncode == -signal.SIGKILL and position() == {
+        "phase": "queued", "attempt": 1, "last_error": "SIGTERM", "error": "the step was interrupted",
+        "from": HEAD_REVISION, "to": "9001_quick", "applied": ["9001_quick"]}
+    assert real_step.live() == ("9001_quick", ["c9001_quick"])
+
+    # A limit long enough, on a slow host too, to get as far as launch 1 did and commit one revision more.
+    limit = math.ceil(3 * took) + 2
+    monkeypatch.setattr(deploy, "MIGRATE_TIMEOUT_SEC", limit)
+    assert real_step.launch() == 1
+    assert steps[1].returncode == -signal.SIGKILL and position() == {
+        "phase": "queued", "attempt": 2, "error": f"the step was killed after {limit} s",
+        "last_error": f"the migration step was killed after {limit} s; rmp_db at 9002_stopped",
+        "from": HEAD_REVISION, "to": "9002_stopped", "applied": ["9001_quick", "9002_stopped"]}
+    assert real_step.live() == ("9002_stopped", ["c9001_quick", "c9002_stopped"])
+
+    # Launch 3 writes the rest: neither kill left a lock behind, and the result names the whole move.
+    assert real_step.launch() == 0 and steps[2].returncode == 0
+    result = result_of(deploy.MAIN)
+    assert result["status"] == "deployed" and (
+        f" rmp_db moved from {HEAD_REVISION} to 9003_hung before the switch (3 revisions, ") in result["summary"]
+    assert (result["schema"]["from"], result["schema"]["to"], result["schema"]["error"]) == (
+        HEAD_REVISION, "9003_hung", None)
+    assert real_step.live() == ("9003_hung", ["c9001_quick", "c9002_stopped", "c9003_hung"])
