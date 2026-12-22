@@ -79,6 +79,14 @@ MAX_ATTEMPTS = 3
 REPLAY_TIMEOUT_SEC = 300
 # The replay's error for a running workflow whose type the head no longer registers.
 UNREGISTERED = "type not registered at head"
+# The step that brings rmp_db to the head's schema before the change (``_migrate``) runs the head's own wrapper,
+# app/db/migrate.py, at most this long.
+MIGRATE_TIMEOUT_SEC = 1800
+# The wrapper's lines a run's position of rmp_db is read from (``_step_answer``): the database's state with its revision
+# or ``none``, each revision as it commits (or the baseline's stamp), and last the result as JSON.
+MIGRATE_STATE = re.compile(r"^migrate: state (\S+) (\S+)(?: \(under the lock\))?\n", re.MULTILINE)
+MIGRATE_COMMITTED = re.compile(r"^migrate: committed (\S+) \((?:stamp|(\d+(?:\.\d+)?) s)\)$", re.MULTILINE)
+MIGRATE_RESULT = "migrate-result: "
 # (path or directory prefix, services restarted when it changes); docs, tests and ops restart nothing.
 SERVICE_PATHS = (
     ("app/", ("rmp-api", "rmp-worker")),
@@ -478,6 +486,105 @@ def write_json(path: Path, data: Dict[str, Any]) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def migrate_out(task_id: str) -> Path:
+    """What the run's last migration step printed, written as it runs, so it survives any kill of the step or of the
+    unit; it stays until a new run of the task is queued."""
+    return RUNS_DIR / task_id / "migrate.out"
+
+
+def _schema_parts(schema: Any) -> Dict[str, Any]:
+    """The well-formed parts of ``schema`` in the shape of the wrapper's result: ``state``, ``from``, ``to`` and
+    ``error``, each a string or None; ``applied``, its ``[revision, seconds]`` pairs; ``drift``, its lines."""
+    schema = schema if isinstance(schema, dict) else {}
+    applied, drift = schema.get("applied"), schema.get("drift")
+    return {**{key: schema[key] if _text(schema.get(key)) else None for key in ("state", "from", "to", "error")},
+            "applied": [pair for pair in applied if isinstance(pair, list) and len(pair) == 2 and _text(pair[0])
+                        and isinstance(pair[1], (int, float)) and 0 <= pair[1] <= MIGRATE_TIMEOUT_SEC]
+            if isinstance(applied, list) else [],
+            "drift": [line for line in drift if _text(line)] if isinstance(drift, list) else []}
+
+
+def _migrate_result(line: str) -> Optional[Dict[str, Any]]:
+    """The wrapper's result in its ``migrate-result:`` line; None when the line is not one JSON object of its shape."""
+    try:
+        result = json.loads(line.removeprefix(MIGRATE_RESULT))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(result, dict) or not {"from", "to", "applied", "drift", "error"} <= result.keys():
+        return None
+    parts = _schema_parts(result)
+    return parts if all(result.get(key) == part for key, part in parts.items()) else None
+
+
+def _step_answer(text: str, error: Optional[str], log: Optional[Callable[[str], None]]) -> Dict[str, Any]:
+    """What one step's output ``text`` says of rmp_db: the wrapper's result when it reads. Otherwise (a kill cut its
+    line off, or a later wrapper prints another shape; one ``log`` line names it) what the ``migrate: state`` and
+    ``migrate: committed`` lines say, without ``drift``, and with ``error`` only when it is given."""
+    states = [(state, None if revision == "none" else revision) for state, revision in MIGRATE_STATE.findall(text)]
+    state = states[-1][0] if states else None
+    line = next((line for line in reversed(text.splitlines()) if line.startswith(MIGRATE_RESULT)), None)
+    result = _migrate_result(line) if line else None
+    if result:
+        return {**result, "state": result["state"] or state}
+    if line and log:
+        log(f"ignored a result line of the migration step that does not read: {line[:100]}")
+    start, committed = states[0][1] if states else None, MIGRATE_COMMITTED.findall(text)
+    return {"state": state, "from": start, "to": committed[-1][0] if committed else start,
+            "applied": [[revision, float(seconds)] for revision, seconds in committed if seconds],
+            **({"error": error} if error else {})}
+
+
+def _fold(schema: Any, text: str, error: Optional[str] = None,
+          log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """The run's position of rmp_db: ``schema``, the saved one, with what a step's output ``text`` says
+    (``_step_answer``) folded in. The text comes from the head's wrapper and this reader is the live tree's, so no
+    line is trusted and nothing here raises.
+
+    The first known ``from`` is kept and no null replaces a known ``to``, so neither a step that finds the database at
+    head nor one that fails before its state line erases a move; ``state``, ``drift`` and ``error`` are the newest
+    said, a result's null error included; each revision counts once, so folding a text again changes nothing."""
+    saved, step = _schema_parts(schema), _step_answer(text, error, log)
+    applied = dict(saved["applied"])
+    for revision, seconds in step["applied"]:
+        applied.setdefault(revision, seconds)
+    return {"state": step["state"] or saved["state"], "from": saved["from"] or step["from"],
+            "to": step["to"] or saved["to"], "applied": [[revision, seconds] for revision, seconds in applied.items()],
+            "drift": step.get("drift", saved["drift"]), "error": step.get("error", saved["error"])}
+
+
+def _position(task_id: str, run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Where this run's migration steps left rmp_db, read only: its saved ``schema`` with ``migrate.out`` folded in,
+    which a launch that died without a word never did; None when no step ran. It never raises, since every ending of a
+    run reads it: a file that cannot be read means no more than the saved ``schema`` is known."""
+    saved, out = run.get("schema"), migrate_out(task_id)
+    try:
+        return _fold(saved, out.read_text(encoding="utf-8", errors="replace"), log=logger.warning)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        logger.warning("Reading %s failed, so only the run's saved schema position is known: %s", out, exc)
+    return _schema_parts(saved) if isinstance(saved, dict) else None
+
+
+def _moved(position: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """``position``'s (from, to) when both are known and differ, else None."""
+    start, end = (position["from"], position["to"]) if position else (None, None)
+    return (start, end) if start and end and start != end else None
+
+
+def schema_move(task_id: str, run: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """The revisions (from, to) this run's migration steps moved rmp_db between; None when no move is known."""
+    return _moved(_position(task_id, run))
+
+
+def schema_note(task_id: str, run: Dict[str, Any]) -> str:
+    """The sentence that names this run's schema move in a summary without one of its own; "" when none is known."""
+    move = schema_move(task_id, run)
+    if move is None:
+        return ""
+    return f" rmp_db moved from {move[0]} to {move[1]} during this run and stays there (ordering rule 17)."
 
 
 def record_attempt(task_id: str, error: str) -> Optional[Dict[str, Any]]:

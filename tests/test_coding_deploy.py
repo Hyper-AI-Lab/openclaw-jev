@@ -4568,3 +4568,122 @@ def test_the_heads_replay_is_logged_when_the_live_replay_could_not_run(repos):
     live_line = "live-history replay on the live code: could not run (it did not finish within 300 s)"
     assert lines.index(head_line) < lines.index(live_line) < lines.index(
         "the live-history replay could not run: it did not finish within 300 s")
+
+
+def step_output(state, start, *revisions, drift=(), error=None, result=True):
+    """What the wrapper (app/db/migrate.py) prints when it finds rmp_db in ``state`` at ``start`` and commits
+    ``revisions``, 0.1 s each: its state line, a line for each commit, ``error`` and, unless ``result`` is False (a
+    kill came first), the result."""
+    end = revisions[-1] if revisions else start
+    lines = [f"migrate: state {state} {start or 'none'}", "migrate: preflight: pg_dump sessions: none",
+             *(f"migrate: committed {revision} (0.1 s)" for revision in revisions)]
+    if error:
+        lines.append(f"migrate: {error}")
+    if result:
+        lines.append("migrate-result: " + json.dumps({
+            "state": state, "from": start, "to": end, "applied": [[revision, 0.1] for revision in revisions],
+            "drift": list(drift), "error": error}))
+    return "".join(f"{line}\n" for line in lines)
+
+
+def test_a_steps_output_gives_the_position_of_rmp_db():
+    moved = {"state": "behind", "from": "0001_baseline", "to": "0003_y",
+             "applied": [["0002_x", 0.1], ["0003_y", 0.1]], "drift": [], "error": None}
+    assert deploy._fold(None, step_output("behind", "0001_baseline", "0002_x", "0003_y")) == moved
+    failed = step_output("behind", "0001_baseline", "0002_x", drift=["- index ix_a"], error="0003_y failed: no")
+    assert deploy._fold(None, failed) == {**moved, "to": "0002_x", "applied": [["0002_x", 0.1]],
+                                          "drift": ["- index ix_a"], "error": "0003_y failed: no"}
+    # Killed before its result: the state and committed lines, and what ended it.
+    killed = step_output("behind", "0001_baseline", "0002_x", "0003_y", result=False)
+    assert deploy._fold(None, killed, "the step was interrupted") == {**moved, "error": "the step was interrupted"}
+    # Killed before its first revision, and before it printed anything.
+    assert deploy.schema_move("t1", {"schema": deploy._fold(None, step_output("behind", "0001_baseline",
+                                                                              result=False))}) is None
+    assert deploy._fold(None, "") == {"state": None, "from": None, "to": None, "applied": [], "drift": [],
+                                      "error": None}
+    # A line a kill cut off is no line of the wrapper's.
+    cut = "migrate: state behind 0001_baseline\nmigrate: committed 0002_x (0.1 s)\nmigrate: committed 0003_"
+    assert deploy._fold(None, cut)["to"] == "0002_x" and deploy._fold(None, "migrate: state behind 0001_b") == (
+        deploy._fold(None, ""))
+
+
+def test_a_state_read_again_a_stamp_and_a_null_revision_are_read_from_their_lines():
+    text = ("migrate: state pre_alembic none\nmigrate: state behind 0001_baseline (under the lock)\n"
+            "migrate: committed 0002_x (12 s)\n")
+    # Another run stamped it meanwhile: the state is the newest, the revision the first printed, which was none.
+    assert deploy._fold(None, text) == {"state": "behind", "from": None, "to": "0002_x", "applied": [["0002_x", 12.0]],
+                                        "drift": [], "error": None}
+    stamped = "migrate: state pre_alembic none\nmigrate: committed 0001_baseline (stamp)\n"
+    assert deploy._fold(None, stamped) == {"state": "pre_alembic", "from": None, "to": "0001_baseline", "applied": [],
+                                           "drift": [], "error": None}
+    # A result that carries no state of its own takes the line's.
+    result = json.dumps({"from": "0005_z", "to": "0005_z", "applied": [], "drift": [], "error": None})
+    assert deploy._fold(None, f"migrate: state ahead 0005_z\nmigrate-result: {result}\n")["state"] == "ahead"
+
+
+def test_folding_a_later_step_keeps_what_earlier_ones_moved():
+    first = deploy._fold(None, step_output("behind", "0001_baseline", "0002_x", error="0003_y failed: no"))
+    assert deploy._fold(first, step_output("behind", "0001_baseline", "0002_x", error="0003_y failed: no")) == first
+    # The next step finds the database at head: the move stays, the state is its own, and its null error clears.
+    second = deploy._fold(first, step_output("at_head", "0002_x", drift=["+ extension vector (allowed)"]))
+    assert second == {"state": "at_head", "from": "0001_baseline", "to": "0002_x", "applied": [["0002_x", 0.1]],
+                      "drift": ["+ extension vector (allowed)"], "error": None}
+    # A step that fails before its state line knows no revision, and one that was killed no drift.
+    nulls = step_output("behind", None, error="could not connect")
+    assert deploy._fold(second, nulls[nulls.index("migrate-result"):]) == {
+        **second, "state": "behind", "drift": [], "error": "could not connect"}
+    assert deploy._fold({**second, "error": "no"}, step_output("at_head", "0002_x", result=False)) == {
+        **second, "error": "no"}
+    assert deploy._fold(second, "", "the step was interrupted") == {**second, "error": "the step was interrupted"}
+
+
+# The wrapper's result line cut off mid-write, and lines of other shapes.
+RESULT = {"state": "behind", "from": "0001_baseline", "to": "0002_x", "applied": [["0002_x", 0.1]], "drift": [],
+          "error": None}
+ODD_RESULTS = [json.dumps(RESULT)[:60], "", "null", "[]", json.dumps({**RESULT, "from": ["0001_baseline"]}),
+               json.dumps({**RESULT, "to": 2}), json.dumps({**RESULT, "applied": "0002_x"}),
+               json.dumps({**RESULT, "applied": [["0002_x"]]}), json.dumps({**RESULT, "applied": [["0002_x", "0.1"]]}),
+               json.dumps({**RESULT, "applied": [["0002_x", float("nan")]]}),
+               json.dumps({**RESULT, "applied": [["0002_x", 10 ** 400]]}), json.dumps({**RESULT, "drift": None}),
+               json.dumps({**RESULT, "drift": [1]}), json.dumps({**RESULT, "error": {}}),
+               json.dumps({**RESULT, "to": "\ud800"}), json.dumps({**RESULT, "state": 1}),
+               *(json.dumps({key: value for key, value in RESULT.items() if key != gone})
+                 for gone in ("from", "to", "applied", "drift", "error")), "[" * 100_000, "9" * 5000]
+
+
+@pytest.mark.parametrize("result", ODD_RESULTS, ids=lambda result: result[:40] or "nothing")
+def test_a_result_line_of_another_shape_is_ignored_and_named_in_one_line(result):
+    lines = []
+    text = step_output("behind", "0001_baseline", "0002_x", result=False) + f"migrate-result: {result}\n"
+    assert deploy._fold(None, text, log=lines.append) == RESULT
+    assert lines == ["ignored a result line of the migration step that does not read: "
+                     + f"migrate-result: {result}"[:100]]
+
+
+def test_the_position_of_a_run_is_read_whatever_its_file_and_state_hold(repos, caplog):
+    out = deploy.migrate_out("t1")
+    moved = {"schema": RESULT}
+    assert deploy._position("t1", {}) is None and deploy._position("t1", moved) == RESULT and caplog.records == []
+    # The file of a launch that died before it read it is folded in, and nothing is saved.
+    write(deploy.RUNS_DIR / "t1", {"migrate.out": step_output("behind", "0002_x", "0003_y", result=False)})
+    run = {"schema": dict(RESULT)}
+    assert deploy._position("t1", run)["to"] == "0003_y" and run == {"schema": RESULT}
+    assert deploy.schema_move("t1", run) == ("0001_baseline", "0003_y")
+    assert deploy.schema_note("t1", run) == (
+        " rmp_db moved from 0001_baseline to 0003_y during this run and stays there (ordering rule 17).")
+    assert deploy.schema_move("t1", {}) == ("0002_x", "0003_y")
+    # Bytes that are not UTF-8, in a line of their own.
+    out.write_bytes(b"\xff\xfe\n" + out.read_bytes())
+    assert deploy.schema_move("t1", {}) == ("0002_x", "0003_y") and caplog.records == []
+    # A saved position of another shape reads as none, or as its well-formed parts.
+    for saved in ("0002_x", ["0002_x"], 7, True):
+        assert deploy.schema_move("t1", {"schema": saved}) == ("0002_x", "0003_y")
+    odd = {"from": "0001_baseline", "to": ["0002_x"], "applied": [["0002_x", 0.1], 3, ["0004_z"]], "drift": "none"}
+    assert deploy._position("t1", {"schema": odd})["applied"] == [["0002_x", 0.1], ["0003_y", 0.1]]
+
+    # A directory in its place: only the saved position is known, one warning says why, and nothing raises.
+    out.unlink()
+    out.mkdir()
+    assert deploy._position("t1", {"schema": "0002_x"}) is None and len(caplog.records) == 1
+    assert deploy._position("t1", moved) == RESULT and deploy.schema_note("t1", {}) == ""
+    assert all(record.levelname == "WARNING" and str(out) in record.getMessage() for record in caplog.records)

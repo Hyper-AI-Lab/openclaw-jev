@@ -27,6 +27,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.pool import NullPool
 
+from app.coding import deploy
 from app.db import fingerprint, migrate
 from app.production import backup_manifest
 from app.db.revision_kind import kind_of
@@ -1374,6 +1375,39 @@ def test_a_failed_run_still_prints_the_result_line(pg_database, tmp_path):
     result = _result(lines)
     assert (result["state"], result["from"], result["to"]) == ("behind", HEAD, "0002_add")
     assert result["error"] == "0003_fails failed: RuntimeError: no"
+
+
+def test_the_deploy_reads_the_wrappers_own_output(pg_database, pg_live_shaped, tmp_path):
+    # The contract between a head's wrapper and the live deploy's reader, which decides what a deploy says about
+    # rmp_db: the result line first, and the state and committed lines when a kill cut it off.
+    applies = _tree(tmp_path, "applies", {"0002_add.py": _revision("0002_add", HEAD, ADD_COLUMN)})
+    fails = _tree(tmp_path, "fails", {
+        "0002_add.py": _revision("0002_add", HEAD, ADD_COLUMN),
+        "0003_more.py": _revision("0003_more", "0002_add", 'op.add_column("tasks", sa.Column("more", sa.String()))'),
+        "0004_fails.py": _revision("0004_fails", "0003_more", 'raise RuntimeError("no")')})
+    assert _upgrade(pg_database.url, allow_empty=True) == 0
+    # A revision applied, one more applied before a failure, a database ahead, a stamp, and a run that never connects.
+    runs = [(pg_database.url, applies, 0), (pg_database.url, fails, 1), (pg_database.url, MIGRATIONS, 0),
+            (pg_live_shaped.url, MIGRATIONS, 0), ("sqlite+aiosqlite:///nowhere.db", MIGRATIONS, 1)]
+    moves, notes = [], []
+    for url, location, code in runs:
+        lines = []
+        assert _upgrade(url, lines, script_location=location) == code, "\n".join(lines)
+        result, printed = _result(lines), "".join(f"{line}\n" for line in lines)
+        assert deploy._fold({}, printed, log=notes.append) == result and notes == []
+        moves.append((result["state"], result["from"], result["to"], [revision for revision, _ in result["applied"]],
+                      result["error"]))
+        cut = printed[:-len(lines[-1]) // 2]
+        killed = deploy._fold({}, cut, "the step was interrupted", notes.append)
+        assert [notes.pop()] == [f"ignored a result line of the migration step that does not read: "
+                                 f"{cut.splitlines()[-1][:100]}"]
+        assert (killed["state"], killed["from"], killed["to"], [revision for revision, _ in killed["applied"]],
+                killed["error"]) == (*moves[-1][:4], "the step was interrupted")
+    assert moves == [("behind", HEAD, "0002_add", ["0002_add"], None),
+                     ("behind", "0002_add", "0003_more", ["0003_more"], "0004_fails failed: RuntimeError: no"),
+                     ("ahead", "0003_more", "0003_more", [], None),
+                     ("pre_alembic", None, HEAD, [], None),
+                     (None, None, None, [], "sqlite+aiosqlite is not a postgresql URL")]
 
 
 def test_check_never_writes(pg_live_shaped, monkeypatch):
