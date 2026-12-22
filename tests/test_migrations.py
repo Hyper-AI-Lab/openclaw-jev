@@ -10,6 +10,7 @@ import ast
 import json
 import os
 import re
+import shlex
 import shutil
 import textwrap
 import threading
@@ -1480,3 +1481,30 @@ def test_a_revision_id_fits_the_version_table(tmp_path, capsys):
     assert "revision = '0002_add_the_events_actor_column'" in source and "down_revision = '0001_baseline'" in source
     assert kind_of(source) == "schema"
     assert ScriptDirectory(str(location)).get_heads() == ["0002_add_the_events_actor_column"]
+
+
+def test_the_runbook_names_the_wrappers_commands(tmp_path, monkeypatch, capsys):
+    # The deploy's waits and blocks send people to this file, and a person types its commands as they stand: an option
+    # misspelt there, or gone from the CLI, fails here instead.
+    runbook = (REPO / deploy.SCHEMA_RUNBOOK).read_text(encoding="utf-8").replace("\\\n", " ")
+
+    def quoted(module):
+        return [shlex.split(args) for args in re.findall(rf"-m {re.escape(module)} ([^`\n]+)", runbook)]
+
+    ran = []
+    monkeypatch.setattr(migrate, "run", lambda url, **options: ran.append(options) or 0)
+    assert all(migrate.main(args) == 0 for args in quoted("app.db.migrate"))
+    # By hand on the deployed tree or a manual ship's, a new install, and the restore's own.
+    assert {(run["command"], run["allow_empty"], run["after_restore"]) for run in ran} == {
+        ("upgrade", False, False), ("upgrade", True, False), ("upgrade", False, True)}
+    assert not any(run["skip_backup_check"] for run in ran)
+    # The offline check from the checkout, on what the probe prints of a database at head with production's extension.
+    live = json.loads((MIGRATIONS / "head.json").read_text(encoding="utf-8"))
+    live["extensions"].append({"name": "vector", "version": "0.6.0"})
+    saved = tmp_path / "rmp_db.fingerprint"
+    saved.write_text(f"SET\nfingerprint\n{json.dumps(live)}\n(1 row)\n", encoding="utf-8")
+    [args] = quoted("app.db.fingerprint")
+    args[args.index("--from-file") + 1] = str(saved)
+    monkeypatch.chdir(REPO)
+    assert fingerprint.main(args) == 0
+    assert capsys.readouterr().out == "+ extension vector (allowed)\n"
