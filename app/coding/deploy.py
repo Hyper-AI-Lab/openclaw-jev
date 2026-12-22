@@ -2058,9 +2058,11 @@ def _back_before_applying(host: Host, task: str, run: Dict[str, Any]) -> None:
 def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
                      log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
     """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count, the
-    migration step (``_migrate``), the reserve again, since the step can run for long, then ``applying`` (with the venv
-    plan, which the log names too) and the change. A resumed run still at ``old`` that waits here, or whose step
-    raises, goes back to its phase before ``applying`` (``_back_before_applying``), so a failed step is an attempt."""
+    migration step (``_migrate``), the reserve again, since the step can run for long, and the count again for a change
+    that leaves ``rmp-api`` running, since only a window that stops it counts once more (``_switch``), then
+    ``applying`` (with the venv plan, which the log names too) and the change. A resumed run still at ``old`` that
+    waits here, or whose step raises, goes back to its phase before ``applying`` (``_back_before_applying``), so a
+    failed step is an attempt."""
     reserved = _reserved(host, log)
     with _canary_held(host, log) if reserved else nullcontext() as canary_lock:
         if canary_lock is None or not _idle(host, log):
@@ -2073,7 +2075,10 @@ def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
             raise
         if not_now:
             _wait(task, run, f"the migration step: {not_now}", log)
-        if not_now or not _reserved(host, log):
+        units = run["affected"]
+        # Of the windows that stop something, only one that stops rmp-api counts again itself.
+        recount = units and "rmp-api" not in units
+        if not_now or not _reserved(host, log) or (recount and not _idle(host, log)):
             _back_before_applying(host, task, run)
             return None
         _save(task, run, phase="applying")

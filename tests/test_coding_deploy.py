@@ -5002,6 +5002,30 @@ def test_the_reserve_is_checked_again_after_the_step(repos):
     assert git(repos.live, "rev-parse", "main") == head
 
 
+@pytest.mark.parametrize("files, unit", [({"plugins/p/index.js": "v2\n"}, "openclaw-gateway"),
+                                         ({"web-stack/backends/w.py": "W = 2\n"}, "aura-web-backends")],
+                         ids=["a plugin", "the web stack"])
+def test_a_task_that_starts_during_the_step_is_counted_before_a_unit_stops(repos, files, unit):
+    # A window that leaves rmp-api running has no count of its own, so the one after the step is the last.
+    write(repos.live, WRAPPER)
+    repos.old = commit(repos.live, "the migrations")
+    git(repos.live, "push", "-q", "origin", "main")
+    head = merged_on_github(repos, files)
+    deploy.queue(main_spec(head))
+
+    def launch(**kwargs):
+        host = FakeHost(repos.live, **kwargs)
+        result = deploy.self_deploy(main_spec(head), host, log=lambda m: None)
+        return result, [c if c[0] != "migrate" else c[:1] for c in host.calls
+                        if c[0] in ("count", "migrate", "systemctl")]
+
+    assert launch(busy=[0, 1]) == (None, [("count", 0), ("migrate",), ("count", 1)])
+    assert (state(deploy.MAIN)["phase"], state(deploy.MAIN)["attempt"]) == ("queued", 0)
+    assert git(repos.live, "rev-parse", "main") == repos.old
+    result, calls = launch()
+    assert result["status"] == "deployed" and calls == [("count", 0), ("migrate",), ("count", 0), *switched(unit)]
+
+
 def test_the_hosts_step_runs_the_trees_wrapper_and_leaves_its_output(tmp_path, monkeypatch):
     tree, python, out = tmp_path / "tree", tmp_path / "venv" / "bin" / "python", tmp_path / "migrate.out"
     tree.mkdir()
