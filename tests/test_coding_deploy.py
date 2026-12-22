@@ -1225,7 +1225,7 @@ def test_a_queued_githubs_main_already_shipped_by_a_reviewed_deploy_is_unchanged
     host = FakeHost(repos.live)
     result = deploy.self_deploy(main_spec(head), host, log=lambda m: None)
     assert result["status"] == "unchanged" and result["old"] == shipped and result["restarted"] == []
-    assert result["summary"] == f"GitHub's main ({head[:12]}) is already live, so nothing changed."
+    assert result["summary"] == f"GitHub's main ({head[:12]}) is already live, so nothing was deployed."
     assert git(repos.live, "rev-parse", "main") == shipped and not [c for c in host.calls if c[0] == "systemctl"]
     assert run_github_unit(tmp_path, monkeypatch, "unchanged", summary=result["summary"]) == (1, [])
 

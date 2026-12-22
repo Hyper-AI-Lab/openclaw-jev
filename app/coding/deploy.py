@@ -1956,7 +1956,7 @@ def _self_deploy(spec: Dict[str, Any], host: Host, log: Callable[[str], None]) -
         head = spec["head"]
         if _is_ancestor(live, head, old):
             return {"status": "unchanged", "old": old, "head": head, "restarted": [], "commits": [],
-                    "summary": f"GitHub's main ({head[:12]}) is already live, so nothing changed."}
+                    "summary": f"GitHub's main ({head[:12]}) is already live, so nothing was deployed."}
         if not _is_ancestor(live, old, head):
             return {"status": "blocked", "summary": f"The live main ({old[:12]}) has commits GitHub's main lacks, so nothing "
                     "was deployed; main is unchanged."}
