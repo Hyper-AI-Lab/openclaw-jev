@@ -80,8 +80,11 @@ REPLAY_TIMEOUT_SEC = 300
 # The replay's error for a running workflow whose type the head no longer registers.
 UNREGISTERED = "type not registered at head"
 # The step that brings rmp_db to the head's schema before the change (``_migrate``) runs the head's own wrapper,
-# app/db/migrate.py, at most this long.
+# app/db/migrate.py, at most this long. A head that has ``MIGRATIONS_ENV`` has the wrapper; ``MIGRATE_NOT_NOW`` is its
+# exit code when it may not write now (a ``pg_dump``, the backup window, another run), which the deploy waits out.
 MIGRATE_TIMEOUT_SEC = 1800
+MIGRATIONS_ENV = "app/db/migrations/env.py"
+MIGRATE_NOT_NOW = 75
 # The wrapper's lines a run's position of rmp_db is read from (``_step_answer``): the database's state with its revision
 # or ``none``, each revision as it commits (or the baseline's stamp), and last the result as JSON.
 MIGRATE_STATE = re.compile(r"^migrate: state (\S+) (\S+)(?: \(under the lock\))?\n", re.MULTILINE)
@@ -1166,6 +1169,17 @@ class Host:
             return {"error": result.get("error") or f"exit {run.returncode}"}
         return result
 
+    def migrate(self, tree: Path, python: Path, out: Path) -> int:
+        """Bring rmp_db to ``tree``'s schema with its own wrapper (``app.db.migrate``) on ``python``; the wrapper's
+        exit code. What it prints goes to ``out`` as it runs, so a kill of the step or of this unit leaves it there;
+        after ``MIGRATE_TIMEOUT_SEC`` the wrapper is killed. The database is this unit's own ``DATABASE_URL``. No flag
+        that lifts one of the wrapper's guards is ever passed: a deploy writes only over a recent backup, and an rmp_db
+        without tables is an incomplete restore or a wrong URL here, never one to build."""
+        with open(out, "wb", opener=lambda name, flags: os.open(name, flags, 0o600)) as printed:
+            return subprocess.run([str(python), "-m", "app.db.migrate", "upgrade", "--json"], cwd=tree,
+                                  env={**os.environ, "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"},
+                                  stdout=printed, stderr=subprocess.STDOUT, timeout=MIGRATE_TIMEOUT_SEC).returncode
+
     def _openclaw_step(self, argv: List[str], timeout: float, failure: str) -> str:
         """Run one of OpenClaw's steps from the live tree, which is the change's (or the revert's) by now: its output,
         or ``failure`` with the end of what it printed when it exits non-zero."""
@@ -1401,6 +1415,71 @@ def _replay_live(host: Host, task: str, run: Dict[str, Any], head: str, target: 
     if run.get("merge"):
         summary += " GitHub's main has the change; it goes live with GitHub's main."
     return {"status": "blocked", **({"pr": run["pr"]} if run.get("pr") else {}), "summary": summary}
+
+
+def _wait(task: str, run: Dict[str, Any], reason: str, log: Callable[[str], None]) -> None:
+    """Log what the run waits for and keep it in its state (``waiting``), for the note of a run that is postponed."""
+    log(f"waiting: {reason}")
+    _save(task, run, waiting=reason)
+
+
+def _step_error(printed: str) -> str:
+    """Why a step's wrapper stopped: its result's error, else the last line it printed."""
+    lines = [line.strip() for line in printed.splitlines() if line.strip() and not line.startswith(MIGRATE_RESULT)]
+    return _step_answer(printed, None, None).get("error") or (lines[-1] if lines else "it printed nothing")
+
+
+def _migrate(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[str]:
+    """The migration step: rmp_db brought to the head's schema by the head's own wrapper, its ``app/`` from ``git
+    archive`` in ``RUNS_DIR/<task>/migrate``, on the venv the head will run on (the run's planned target, else the one
+    the live link names). It runs before the change, while the old code still serves, which every revision allows
+    (ordering rule 17: a revision only adds), so a failure leaves the host as it was; a rollback never runs it. None
+    when rmp_db is at the head's schema, or ahead of it, or the head has no migrations; the reason when the wrapper may
+    not write now; anything else is raised, an error before the change.
+
+    Whatever ends the wrapper, what it printed is logged and folded into the run's ``schema``, on disk, before anything
+    else happens, so no relaunch and no kill loses a move of rmp_db (``_fold``)."""
+    live, head = host.live, run["head"]
+    if not tracked_files(live, head, MIGRATIONS_ENV):
+        return None
+    tree, out, plan = RUNS_DIR / task / "migrate", migrate_out(task), run.get("venv")
+    if out.exists():
+        # An earlier launch's, which a kill may have kept from reading it, and the wrapper's start empties it.
+        _save(task, run, schema=_position(task, run))
+    venv = plan["target"] if plan else os.path.realpath(live / "venv")
+    code: Optional[int] = None
+    error: Optional[str] = None
+    try:
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir(parents=True, mode=0o700)
+        with tarfile.open(fileobj=io.BytesIO(_git_bytes(live, "archive", "--format=tar", head, "app"))) as archive:
+            archive.extractall(tree, filter="data")
+        log(f"bringing rmp_db to the schema of {head[:12]} (its app.db.migrate upgrade, on {venv})")
+        try:
+            code = host.migrate(tree, Path(venv) / "bin" / "python", out)
+        except subprocess.TimeoutExpired:
+            error = f"the step was killed after {MIGRATE_TIMEOUT_SEC} s"
+        except Interrupted:
+            error = "the step was interrupted"
+            raise
+        finally:
+            # Without the file the step never started, and the error that says why is the one raised.
+            printed = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
+            for line in printed.splitlines():
+                log(line)
+            _save(task, run, schema=_fold(run.get("schema"), printed, error, log))
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+    if error:
+        raise RuntimeError(f"the migration step was killed after {MIGRATE_TIMEOUT_SEC} s; rmp_db at "
+                           f"{run['schema']['to'] or 'an unknown revision'}")
+    if code == MIGRATE_NOT_NOW:
+        return _step_error(printed)
+    if code != 0:
+        raise RuntimeError(f"the migration step failed (exit {code}): {_step_error(printed)}")
+    if run.get("waiting"):
+        _save(task, run, waiting=None)
+    return None
 
 
 def _canonical(link: Path, path: Union[str, Path]) -> str:
@@ -1809,21 +1888,43 @@ def _canary_held(host: Host, log: Callable[[str], None]) -> Iterator[Optional[Ex
         yield stack
 
 
+def _reserved(host: Host, log: Callable[[str], None]) -> bool:
+    """Whether the change may still start in this unit's time (``APPLY_RESERVE_SEC``), logged as waiting when not."""
+    if host.elapsed() <= DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC:
+        return True
+    log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
+        "for the change")
+    return False
+
+
+def _back_before_applying(host: Host, task: str, run: Dict[str, Any]) -> None:
+    """Put a run resumed at ``applying``, with the live main still at ``old``, back in its phase before it, like a run
+    that never reached it, unless its venv link no longer points at its recorded previous venv (killed between the
+    switch and the fast-forward): it then stays ``applying`` until its window completes."""
+    if run.get("phase") == "applying" and not _venv_moved(host.live, run):
+        _save(task, run, phase=_before_applying(run))
+
+
 def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
                      log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
-    """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count,
-    ``applying`` (with the venv plan, which the log names too), then the change. A resumed run still at ``old`` that
-    waits here goes back to its phase before ``applying``, like a run that never reached it, unless its venv link no
-    longer points at its recorded previous venv (killed between the switch and the fast-forward): it then stays
-    ``applying`` until its window completes."""
-    reserved = host.elapsed() <= DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC
-    if not reserved:
-        log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
-            "for the change")
+    """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count, the
+    migration step (``_migrate``), the reserve again, since the step can run for long, then ``applying`` (with the venv
+    plan, which the log names too) and the change. A resumed run still at ``old`` that waits here, or whose step
+    raises, goes back to its phase before ``applying`` (``_back_before_applying``), so a failed step is an attempt."""
+    reserved = _reserved(host, log)
     with _canary_held(host, log) if reserved else nullcontext() as canary_lock:
         if canary_lock is None or not _idle(host, log):
-            if run.get("phase") == "applying" and not _venv_moved(host.live, run):
-                _save(task, run, phase=_before_applying(run))
+            _back_before_applying(host, task, run)
+            return None
+        try:
+            not_now = _migrate(host, task, run, log)
+        except BaseException:
+            _back_before_applying(host, task, run)
+            raise
+        if not_now:
+            _wait(task, run, f"the migration step: {not_now}", log)
+        if not_now or not _reserved(host, log):
+            _back_before_applying(host, task, run)
             return None
         _save(task, run, phase="applying")
         plan = run.get("venv")
