@@ -4707,6 +4707,11 @@ def test_the_position_of_a_run_is_read_whatever_its_file_and_state_hold(repos, c
     assert all(record.levelname == "WARNING" and str(out) in record.getMessage() for record in caplog.records)
 
 
+def result_of(task):
+    """The result a run recorded."""
+    return json.loads(deploy.spec_file(task).with_name("result.json").read_text())
+
+
 # A head whose tree has the migration wrapper: every deploy of one runs the step.
 WRAPPER = {"app/db/migrations/env.py": "# Alembic's environment\n"}
 LOCK_TIMEOUT = "0002_x failed: 55P03 canceling statement due to lock timeout"
@@ -4876,7 +4881,7 @@ def test_a_killed_step_keeps_its_committed_position(repos, monkeypatch, ending):
     kill, error = {"the time limit": (subprocess.TimeoutExpired("app.db.migrate", deploy.MIGRATE_TIMEOUT_SEC),
                                       "the migration step was killed after 1800 s; rmp_db at 0002_x"),
                    "SIGTERM": (deploy.Interrupted("SIGTERM"), "SIGTERM")}[ending]
-    host = FakeHost(repos.live, steps=[(kill, printed)])
+    host = FakeHost(repos.live, steps=[(kill, printed)] * 3)
     monkeypatch.setattr(deploy, "Host", lambda: host)
     assert unit.main(str(deploy.spec_file(task))) == 1
     run = state(task)
@@ -4885,6 +4890,11 @@ def test_a_killed_step_keeps_its_committed_position(repos, monkeypatch, ending):
         "state": "behind", "from": "0001_baseline", "to": "0002_x", "applied": [["0002_x", 0.1]], "drift": [],
         "error": {"the time limit": "the step was killed after 1800 s", "SIGTERM": "the step was interrupted"}[ending]}
     assert not [c for c in host.calls if c[0] == "systemctl"] and not (deploy.RUNS_DIR / task / "migrate").exists()
+    # The third such failure ends the run, and its summary names the move.
+    assert [unit.main(str(deploy.spec_file(task))) for _ in range(2)] == [1, 1]
+    assert result_of(task)["summary"] == (
+        f"The deploy failed 3 times before changing the code (last: {error}); main is unchanged. rmp_db moved from "
+        "0001_baseline to 0002_x before the failure.")
 
 
 def test_a_step_killed_before_it_knew_a_revision_says_so(repos):
@@ -4906,7 +4916,7 @@ def test_a_silent_death_after_a_commit_keeps_the_move(repos, monkeypatch):
                                                   "migrate: committed 0002_x (0.1 s)\n"})
     launched(task, 1)
     host = FakeHost(repos.live, steps=[(1, step_output("at_head", "0002_x", error="could not connect")),
-                                       (1, "")])
+                                       (1, ""), (1, "")])
     monkeypatch.setattr(deploy, "Host", lambda: host)
     moved = {"from": "0001_baseline", "to": "0002_x", "applied": [["0002_x", 0.1]]}
     # Launch 2 folds that file before its own step empties it, and fails; launch 3's step prints nothing at all.
@@ -4914,6 +4924,8 @@ def test_a_silent_death_after_a_commit_keeps_the_move(repos, monkeypatch):
         assert unit.main(str(deploy.spec_file(task))) == 1
         assert {key: state(task)["schema"][key] for key in moved} == moved
     assert deploy.migrate_out(task).read_text() == ""
+    assert unit.main(str(deploy.spec_file(task))) == 1 and result_of(task)["summary"].endswith(
+        "main is unchanged. rmp_db moved from 0001_baseline to 0002_x before the failure.")
 
 
 def test_a_resumed_applying_run_runs_the_step_again(repos):
@@ -5139,6 +5151,12 @@ def test_a_head_with_a_data_revision_waits_for_a_recent_backup_before_the_lock(r
     assert goes_on(repos, the_spec)
     deploy.write_json(deploy.state_file(task), {**state(task), "schema": {**position, "applied": [["0002_x", 0.1]]}})
     assert waits_for(repos, the_spec).startswith("the head adds or edits the data revision")
+    # Nor does the revision that the run a later head replaces has applied.
+    deploy.write_json(deploy.state_file(task), {**state(task), "schema": position})
+    later = repos.change({"app/a.py": "A = 3\n"}, on=head)
+    git(repos.live, "push", "-q", "origin", f"{later}:refs/heads/main")
+    deploy.queue(main_spec(later))
+    assert goes_on(repos, main_spec(later)) and state(task)["attempt"] == 0
 
 
 def test_a_schema_revision_waits_for_no_recent_backup(repos):
@@ -5222,6 +5240,9 @@ def test_a_revert_that_deletes_revision_files_deploys(repos, monkeypatch, age_h)
     host = BeforeTheLockHost(repos.live, steps=[(0, step_output("ahead", "0005_ix_steps_idempotency_key"))])
     result = deploy.self_deploy(main_spec(head), host, log=lambda m: None)
     assert result["status"] == "deployed" and git(repos.live, "rev-parse", "main") == head
+    assert result["summary"] == (
+        f"Deployed {head[:12]} to main. Restarted rmp-api, rmp-worker; health and readiness passed and the canary "
+        "passed. rmp_db is at 0005_ix_steps_idempotency_key, which this tree does not have; no revision ran.")
     assert ("hold", deploy.CODE_RELOAD_LOCK, deploy.LOCK_WAIT_SEC) in host.calls
     assert [c[0] for c in host.calls].count("migrate") == 1 and state(deploy.MAIN)["attempt"] == 0
     # No file the range deletes was asked of git at the head.
@@ -5427,3 +5448,351 @@ def test_the_pre_lock_margin_covers_the_time_to_the_step():
     assert deploy.BACKUP_PRECHECK_MAX_AGE_H + latest_h < migrate.BACKUP_MAX_AGE_H
     assert deploy.DATA_PRECHECK_MAX_AGE_H + latest_h < migrate.DATA_BACKUP_MAX_AGE_H
     assert deploy.BACKUP_WINDOW_UTC == migrate.BACKUP_WINDOW_UTC and deploy.MIGRATE_NOT_NOW == migrate.NOT_NOW
+
+
+A_TO_B = (0, step_output("behind", "0001_baseline", "0002_x"))
+AT_B = (0, step_output("at_head", "0002_x"))
+MOVED_NOTE = " rmp_db moved from 0001_baseline to 0002_x during this run and stays there (ordering rule 17)."
+MOVED_BEFORE_THE_SWITCH = " rmp_db moved from 0001_baseline to 0002_x before the switch (1 revision, 0.1 s)."
+
+
+def test_the_result_and_summary_carry_the_schema_move(repos):
+    task, the_spec, head = migrating(repos, revision_files("0002_x", "0003_y"))
+    steps = [(0, step_output("behind", "0001_baseline", "0002_x", "0003_y", drift=["+ extension vector (allowed)"]))]
+    result = deploy.self_deploy(the_spec, FakeHost(repos.live, steps=steps), log=lambda m: None)
+    assert result["status"] == "deployed" and result["summary"] == (
+        f"Deployed {head[:12]} to main. Restarted rmp-api, rmp-worker; health and readiness passed and the canary "
+        "passed. rmp_db moved from 0001_baseline to 0003_y before the switch (2 revisions, 0.2 s).")
+    assert result["schema"] == {
+        "state": "behind", "from": "0001_baseline", "to": "0003_y", "applied": [["0002_x", 0.1], ["0003_y", 0.1]],
+        "drift": ["+ extension vector (allowed)"], "error": None}
+    # A step at head has nothing to say, and its result says where rmp_db is.
+    deploy.state_file(task).unlink()
+    repos.old = head
+    later = repos.change({"app/a.py": "A = 3\n"}, on=head)
+    git(repos.live, "push", "-q", "origin", f"{later}:refs/heads/main")
+    deploy.queue(main_spec(later))
+    result = deploy.self_deploy(main_spec(later), FakeHost(repos.live, steps=[AT_B]), log=lambda m: None)
+    assert "rmp_db" not in result["summary"] and result["schema"]["to"] == result["schema"]["from"] == "0002_x"
+
+
+def test_a_deployed_result_names_drift_that_is_not_allowed(repos):
+    task, the_spec, head = migrating(repos)
+    allowed, drift = "+ extension vector (allowed)", ["- index ix_a on events", "+ column tasks.note text"]
+    results = []
+    for lines in ([allowed], [allowed, *drift], drift[:1]):
+        git(repos.live, "reset", "-q", "--hard", repos.old)
+        deploy.state_file(task).unlink()
+        deploy.queue(the_spec)
+        steps = [(0, step_output("at_head", "0001_baseline", drift=lines))]
+        results.append(deploy.self_deploy(the_spec, FakeHost(repos.live, steps=steps), log=lambda m: None)["summary"])
+    assert results[0].endswith("the canary passed.")
+    assert results[1].endswith("the canary passed. rmp_db differs from the head's head.json in 2 ways (the migrate: "
+                               "drift: lines in deploy.log).")
+    assert results[2].endswith(" rmp_db differs from the head's head.json in 1 way (the migrate: drift: lines in "
+                               "deploy.log).")
+
+
+def test_the_third_failed_step_ends_the_run_failed_with_its_error(repos, monkeypatch):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos)
+    failed = (1, step_output("behind", "0001_baseline", error=LOCK_TIMEOUT))
+    monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live, steps=[failed]))
+    assert [unit.main(str(deploy.spec_file(task))) for _ in range(3)] == [1, 1, 1]
+    result = result_of(task)
+    assert result["status"] == "failed" and result["summary"] == (
+        "The deploy failed 3 times before changing the code (last: the migration step failed (exit 1): "
+        f"{LOCK_TIMEOUT}); main is unchanged.")
+    [(note, incident)] = seen.notes
+    assert LOCK_TIMEOUT in note and not deploy.state_file(task).exists()
+    assert git(repos.live, "rev-parse", "main") == repos.old
+
+
+def test_a_failure_whose_step_never_ran_says_before_changing_anything(repos, monkeypatch):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos)
+    monkeypatch.setattr(deploy, "Host", lambda: BlippingHost(repos.live, baselines=[RuntimeError("no server")]))
+    assert [unit.main(str(deploy.spec_file(task))) for _ in range(3)] == [1, 1, 1]
+    assert result_of(task)["summary"] == (
+        "The deploy failed 3 times before changing anything (last: no server); main is unchanged.")
+
+
+@pytest.mark.parametrize("source", ["github", "reviewed"])
+def test_a_failed_step_after_a_committed_revision_names_the_schema_position(repos, monkeypatch, source):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos, source=source)
+    # The first launch commits 0002_x before 0003_y fails; the later ones find 0002_x there.
+    failed = "0003_y failed: 23503 insert or update violates foreign key constraint"
+    steps = [(1, step_output("behind", "0001_baseline", "0002_x", error=failed)),
+             (1, step_output("behind", "0002_x", error=failed)), (1, step_output("behind", "0002_x", error=failed))]
+    monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live, steps=[steps.pop(0)]))
+    assert [unit.main(str(deploy.spec_file(task))) for _ in range(3)] == [1, 1, 1]
+    landed = "" if source == "github" else " GitHub's main has the change; it goes live with GitHub's main."
+    assert result_of(task)["summary"] == (
+        f"The deploy failed 3 times before changing the code (last: the migration step failed (exit 1): {failed}); "
+        f"main is unchanged. rmp_db moved from 0001_baseline to 0002_x before the failure.{landed}")
+
+
+def test_a_rollback_after_the_step_says_where_rmp_db_stays(repos):
+    task, the_spec, head = migrating(repos, revision_files("0002_x"))
+    failed = {"failure": "CANARY FAIL: task failed", "canary": None}
+    result = deploy.self_deploy(the_spec, FakeHost(repos.live, checks=[failed], steps=[A_TO_B]), log=lambda m: None)
+    assert result["status"] == "rolled_back" and result["schema"]["to"] == "0002_x"
+    assert result["summary"].endswith(
+        " rmp_db stays at 0002_x, ahead of the reverted code (ordering rule 17); no PR that adds a revision merges "
+        "until the one that re-lands 0002_x's revision files (rule 46).")
+    # A rollback whose step moved nothing says nothing of it.
+    deploy.state_file(task).unlink()
+    git(repos.live, "reset", "-q", "--hard", repos.old)
+    git(repos.live, "push", "-q", "--force", "origin", f"{head}:refs/heads/main")
+    deploy.queue(the_spec)
+    result = deploy.self_deploy(the_spec, FakeHost(repos.live, checks=[failed], steps=[AT_B]), log=lambda m: None)
+    assert result["status"] == "rolled_back" and "rmp_db" not in result["summary"]
+
+
+def test_the_schema_move_survives_a_relaunch(repos):
+    task, the_spec, head = migrating(repos, revision_files("0002_x"))
+    # Launch 1's step moves rmp_db, then the count after the API stopped finds a task; launch 2's step is at head.
+    assert deploy.self_deploy(the_spec, FakeHost(repos.live, busy=[0, 1], steps=[A_TO_B]), log=lambda m: None) is None
+    assert (state(task)["phase"], state(task)["attempt"], state(task)["schema"]["to"]) == ("queued", 0, "0002_x")
+    result = deploy.self_deploy(the_spec, FakeHost(repos.live, steps=[AT_B]), log=lambda m: None)
+    assert result["status"] == "deployed" and result["summary"].endswith(MOVED_BEFORE_THE_SWITCH)
+    assert result["schema"] == {"state": "at_head", "from": "0001_baseline", "to": "0002_x",
+                                "applied": [["0002_x", 0.1]], "drift": [], "error": None}
+
+
+def moved_and_sent_back(repos, source="github"):
+    """A run whose launch 1 moved rmp_db and was then sent back by the count after the API stopped: its task, spec
+    and head."""
+    task, the_spec, head = migrating(repos, source=source)
+    assert deploy.self_deploy(the_spec, FakeHost(repos.live, busy=[0, 1], steps=[A_TO_B]), log=lambda m: None) is None
+    return task, the_spec, head
+
+
+BLOCKED_AFTER_A_MOVE = {
+    "a hand edit": ("github", "blocked", "was edited by hand"),
+    "a replay": ("github", "blocked", "cannot replay running workflow(s) workflow-b"),
+    "CI on the merge": ("reviewed", "blocked", "is failure, so nothing was deployed here"),
+    "a moved live main": ("reviewed", "failed", "main moved while the deploy waited"),
+    "a manual ship": ("github", "unchanged", "is already live"),
+}
+
+
+@pytest.mark.parametrize("ending", BLOCKED_AFTER_A_MOVE)
+def test_a_blocked_result_after_a_moved_step_names_the_move(repos, ending):
+    source, status, words = BLOCKED_AFTER_A_MOVE[ending]
+    task, the_spec, head = moved_and_sent_back(repos, source)
+    host = FakeHost(repos.live)
+    if ending == "a hand edit":
+        # Made while the baseline runs, so that the check under the lock finds it.
+        host.readiness_report = lambda: write(repos.mirror["plugins/"], {"p/index.js": "by hand\n"}) or {}
+    elif ending == "a replay":
+        host.replays = [{"replayed": [], "failed": {"workflow-b": NONDETERMINISM}, "unregistered": {}},
+                        {"replayed": ["workflow-b"], "failed": {}}]
+    elif ending == "CI on the merge":
+        host.ci = {head: "failure"}
+    elif ending == "a moved live main":
+        write(repos.live, {"docs/d.md": "another deploy\n"})
+        commit(repos.live, "another deploy")
+    else:
+        git(repos.live, "merge", "-q", "--ff-only", head)
+    result = deploy.self_deploy(the_spec, host, log=lambda m: None)
+    assert result["status"] == status and words in result["summary"] and result["summary"].endswith(MOVED_NOTE)
+    assert result["summary"].count("rmp_db") == 1 and "schema" not in result
+
+
+def test_a_deployed_or_rolled_back_result_names_the_move_once(repos):
+    task, the_spec, head = moved_and_sent_back(repos)
+    failed = {"failure": "CANARY FAIL: task failed", "canary": None}
+    for checks, status in ([failed], "rolled_back"), ([], "deployed"):
+        result = deploy.self_deploy(the_spec, FakeHost(repos.live, checks=checks, steps=[AT_B]), log=lambda m: None)
+        assert result["status"] == status and MOVED_NOTE not in result["summary"]
+        assert len(re.findall("rmp_db (?:moved|stays)", result["summary"])) == 1
+        # The revert is on GitHub's main now; the next run starts from the live main as it was, at the same head.
+        git(repos.live, "reset", "-q", "--hard", repos.old)
+        git(repos.live, "push", "-q", "--force", "origin", f"{head}:refs/heads/main")
+        deploy.write_json(deploy.state_file(task), {**state(task), "phase": "queued"})
+
+
+@pytest.mark.parametrize("known", ["schema", "migrate.out"])
+@pytest.mark.parametrize("ending", ["dead before the change", "stuck", "aborted", "a live main it did not make"])
+def test_every_ending_of_a_moved_run_names_the_move(repos, systemd_run, ending, known):
+    task, the_spec, head = migrating(repos)
+    if known == "schema":
+        deploy.write_json(deploy.state_file(task), {**state(task), "schema": deploy._fold(None, A_TO_B[1])})
+    else:
+        write(deploy.RUNS_DIR / task, {"migrate.out": step_output("behind", "0001_baseline", "0002_x", result=False)})
+    if ending in ("stuck", "a live main it did not make"):
+        deploy.write_json(deploy.state_file(task), {**state(task), "phase": "merged", "old": repos.old, "head": head,
+                                                    "affected": [], "baseline": []})
+    if ending == "aborted":
+        assert deploy.abort_run(task).startswith("Aborted the deploy of main in phase queued")
+        result = result_of(task)
+    elif ending == "a live main it did not make":
+        result = deploy.self_deploy(the_spec, FakeHost(repos.live), log=lambda m: None)
+        assert "which this deploy did not make" in result["summary"]
+    else:
+        launched(task, 3, **({"escapes": 3} if ending == "stuck" else {"started": 0}))
+        [(_, _, result)] = deploy.end_dead_runs(FakeHost(repos.live))
+    assert result["status"] == ("stuck" if ending == "stuck" else "failed")
+    assert result["summary"].endswith(MOVED_NOTE) and result["summary"].count("rmp_db") == 1
+
+
+@pytest.mark.parametrize("known", ["file", "state"])
+def test_a_replaced_queued_run_keeps_the_schema_move(repos, known):
+    task, the_spec, head = moved_and_sent_back(repos)
+    if known == "file":
+        # Launch 1 died without a word instead: the move is in its step's output alone.
+        deploy.write_json(deploy.state_file(task), {**state(task), "schema": None})
+    else:
+        # Launch 2's step found rmp_db at head and rewrote the file: the move is in the state alone.
+        assert deploy.self_deploy(the_spec, FakeHost(repos.live, busy=[0, 1], steps=[AT_B]), log=lambda m: None) is None
+        assert deploy.migrate_out(task).read_text() == AT_B[1]
+    deploy.write_json(deploy.state_file(task), {**state(task), "attempt": 1, "waiting": "a backup"})
+    replaced, printed = state(task), deploy.migrate_out(task).read_text()
+    later = repos.change({"app/a.py": "A = 3\n"}, on=head)
+    git(repos.live, "push", "-q", "origin", f"{later}:refs/heads/main")
+    deploy.queue(main_spec(later))
+    # The replacing run starts at that position, and with nothing else of the replaced one's.
+    now = state(task)
+    assert deploy.migrate_out(task).read_text() == printed and now.get("schema") == replaced.get("schema")
+    assert (now["attempt"], now["launches"]) == (0, 0) and "waiting" not in now
+    result = deploy.self_deploy(main_spec(later), FakeHost(repos.live, steps=[AT_B]), log=lambda m: None)
+    assert result["status"] == "deployed" and result["summary"].endswith(MOVED_BEFORE_THE_SWITCH)
+
+    # That run ended with a result, which named the move: the next one starts from nothing.
+    deploy.state_file(task).unlink()
+    assert deploy.migrate_out(task).exists()
+    deploy.queue(main_spec(repos.change({"app/a.py": "A = 4\n"}, on=later)))
+    assert not deploy.migrate_out(task).exists() and "schema" not in state(task)
+
+
+def test_a_moved_run_replaced_by_its_revert_names_both(repos):
+    # The head that moved rmp_db was reverted on GitHub before it went live: the new tree does not have the revision.
+    task, the_spec, head = moved_and_sent_back(repos)
+    later = repos.change({"app/a.py": "A = 3\n"}, on=head)
+    git(repos.live, "push", "-q", "origin", f"{later}:refs/heads/main")
+    deploy.queue(main_spec(later))
+    steps = [(0, step_output("ahead", "0002_x", drift=["+ column tasks.note text"]))]
+    result = deploy.self_deploy(main_spec(later), FakeHost(repos.live, steps=steps), log=lambda m: None)
+    assert result["summary"].endswith(
+        " rmp_db moved from 0001_baseline to 0002_x before the switch (1 revision, 0.1 s); this tree does not have "
+        "0002_x. rmp_db differs from the head's head.json in 1 way (the migrate: drift: lines in deploy.log).")
+
+
+def test_a_null_from_or_to_never_replaces_a_known_position(repos, monkeypatch):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos)
+    # The wrapper's whole output when it fails before its state line: an error and a result that knows no revision.
+    refused = "migrate: could not connect\nmigrate-result: " + json.dumps(
+        {"state": None, "from": None, "to": None, "applied": [], "drift": [], "error": "could not connect"}) + "\n"
+    moved = step_output("behind", "0001_baseline", "0002_x", error="0003_y failed: no")
+    steps = [(1, refused), (1, moved), (1, refused)]
+    monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live, steps=[steps.pop(0)]))
+    positions = []
+    for _ in range(2):
+        assert unit.main(str(deploy.spec_file(task))) == 1
+        positions.append((state(task)["schema"]["from"], state(task)["schema"]["to"]))
+    assert positions == [(None, None), ("0001_baseline", "0002_x")]
+    # Launch 3 fails before its state line too: the position is kept, on disk and in the last failure's summary.
+    kept = []
+    record_attempt = deploy.record_attempt
+    monkeypatch.setattr(deploy, "record_attempt", lambda task_id, error: kept.append(state(task)["schema"])
+                        or record_attempt(task_id, error))
+    assert unit.main(str(deploy.spec_file(task))) == 1
+    assert [(schema["from"], schema["to"], schema["error"]) for schema in kept] == [
+        ("0001_baseline", "0002_x", "could not connect")]
+    assert result_of(task)["summary"] == (
+        "The deploy failed 3 times before changing the code (last: the migration step failed (exit 1): could not "
+        "connect); main is unchanged. rmp_db moved from 0001_baseline to 0002_x before the failure.")
+
+
+ODD_FILES = {
+    "cut off": 'migrate-result: {"state": "behind", "from": "0001_base',
+    "another shape": 'migrate-result: {"state": "behind", "from": ["0001_baseline"], "to": "0002_x", "drift": []}\n',
+}
+
+
+@pytest.mark.parametrize("odd", ODD_FILES)
+def test_a_malformed_result_line_never_stops_an_ending(repos, monkeypatch, systemd_run, caplog, capsys, odd):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos)
+    printed = step_output("behind", "0001_baseline", "0002_x", result=False) + ODD_FILES[odd]
+    ignored = "ignored a result line of the migration step that does not read: " + ODD_FILES[odd].strip()[:100]
+    # The step itself, and the third failure that ends the run.
+    monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live, steps=[(1, printed)]))
+    assert unit.main(str(deploy.spec_file(task))) == 1
+    assert (state(task)["schema"]["from"], state(task)["schema"]["to"]) == ("0001_baseline", "0002_x")
+    assert capsys.readouterr().out.count(ignored) == 1
+    assert [unit.main(str(deploy.spec_file(task))) for _ in range(2)] == [1, 1]
+    assert result_of(task)["summary"].endswith(" rmp_db moved from 0001_baseline to 0002_x before the failure.")
+    # The endings outside the unit, from the file alone.
+    for ending in ("dead", "aborted"):
+        deploy.queue({**the_spec, "head": repos.old})
+        write(deploy.RUNS_DIR / task, {"migrate.out": printed})
+        caplog.clear()
+        if ending == "dead":
+            launched(task, 3, started=0)
+            assert len(deploy.end_dead_runs(FakeHost(repos.live))) == 1
+        else:
+            assert deploy.abort_run(task).startswith("Aborted the deploy of main")
+        assert result_of(task)["summary"].endswith(MOVED_NOTE)
+        said = [record.getMessage() for record in caplog.records]
+        assert [line for line in said if "migration step" in line] == [ignored]
+
+
+def test_a_directory_in_place_of_the_steps_output_stops_no_ending(repos, monkeypatch, systemd_run, caplog):
+    unit, seen = deploy_unit(monkeypatch)
+    monkeypatch.setattr(deploy, "Host", lambda: FakeHost(repos.live))
+    task, the_spec, head = migrating(repos)
+    unchanged = {"dead": "main is unchanged.", "aborted": "Aborted by hand; nothing was deployed; main is unchanged."}
+    for ending in ("failed", "dead", "aborted"):
+        # queue() cannot remove it either, and goes on.
+        deploy.migrate_out(task).mkdir(exist_ok=True)
+        deploy.queue({**the_spec, "head": repos.old if ending != "failed" else head})
+        if ending == "failed":
+            # The step cannot write its output there: an error before the change that names the path.
+            assert [unit.main(str(deploy.spec_file(task))) for _ in range(3)] == [1, 1, 1]
+            summary = result_of(task)["summary"]
+            assert str(deploy.migrate_out(task)) in summary and summary.endswith("main is unchanged.")
+            continue
+        if ending == "dead":
+            launched(task, 3, started=0)
+            assert len(deploy.end_dead_runs(FakeHost(repos.live))) == 1
+        else:
+            assert deploy.abort_run(task).startswith("Aborted the deploy of main")
+        assert result_of(task)["summary"].endswith(unchanged[ending])
+    assert git(repos.live, "rev-parse", "main") == repos.old
+    assert [record for record in caplog.records if str(deploy.migrate_out(task)) in record.getMessage()]
+
+
+@pytest.mark.parametrize("source", ["github", "reviewed"])
+def test_a_postponed_run_after_the_step_names_the_schema_move(repos, monkeypatch, source):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = moved_and_sent_back(repos, source)
+    assert state(task)["phase"] == {"github": "queued", "reviewed": "landed"}[source]
+    assert unit.main(str(deploy.spec_file(task)), postpone=True) == 1
+    result = result_of(task)
+    assert result["status"] == "postponed" and result["summary"].endswith(
+        {"github": "main is unchanged.", "reviewed": "once Aura is idle."}[source] + MOVED_NOTE)
+    assert "While Aura was idle" not in result["summary"]
+
+
+def test_a_postponed_run_names_what_it_waited_for(repos, monkeypatch):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos, revision_files("0002_d", kind="data"))
+    name = only_backup(repos, 7)
+    waited = waits_for(repos, the_spec)
+    assert waited == data_reason("0002_d", f"the newest under {repos.backups} is {name}, 7.0 h old")
+    assert unit.main(str(deploy.spec_file(task)), postpone=True) == 1
+    [(note, incident)] = seen.notes
+    assert result_of(task)["summary"] == (
+        "Aura was still busy 2 hours after this deploy was queued, so nothing was deployed; main is unchanged. While "
+        f"Aura was idle, the deploy was waiting for: {waited}.") and waited in note
+    # A run whose last launch passed the check waited for Aura alone.
+    deploy.queue(the_spec)
+    assert waits_for(repos, the_spec) == waited
+    only_backup(repos, 1)
+    assert goes_on(repos, the_spec)
+    assert unit.main(str(deploy.spec_file(task)), postpone=True) == 1
+    assert result_of(task)["summary"].endswith("so nothing was deployed; main is unchanged.")

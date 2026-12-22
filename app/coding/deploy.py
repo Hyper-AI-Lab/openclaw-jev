@@ -41,7 +41,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict
 from datetime import datetime, time as clock_time, timezone
 from pathlib import Path
@@ -609,9 +609,9 @@ def schema_note(task_id: str, run: Dict[str, Any]) -> str:
 
 def record_attempt(task_id: str, error: str) -> Optional[Dict[str, Any]]:
     """Count an error before the change (an exception or ``SIGTERM`` before ``applying``, when nothing on the host has
-    changed): the attempt and its error go into the run's state, quietly, and the launcher relaunches the run through
-    the gate. The ``MAX_ATTEMPTS``-th ends the run: its ``failed`` result. None while the run is retried, or when it has
-    no state."""
+    changed but rmp_db, by a migration step): the attempt and its error go into the run's state, quietly, and the
+    launcher relaunches the run through the gate. The ``MAX_ATTEMPTS``-th ends the run: its ``failed`` result, which
+    names a move of rmp_db. None while the run is retried, or when it has no state."""
     path = state_file(task_id)
     run = _read_json(path)
     if run is None:
@@ -622,7 +622,13 @@ def record_attempt(task_id: str, error: str) -> Optional[Dict[str, Any]]:
                       "ended": run.get("started", run.get("launches", 0))})
     if attempt < MAX_ATTEMPTS:
         return None
-    summary = f"The deploy failed {attempt} times before changing anything (last: {error[:300]}); main is unchanged."
+    # A step that ran may have changed the database, also when it failed: a revision can commit part of what it does.
+    position = _position(task_id, run)
+    summary = (f"The deploy failed {attempt} times before changing {'anything' if position is None else 'the code'} "
+               f"(last: {error[:300]}); main is unchanged.")
+    move = _moved(position)
+    if move:
+        summary += f" rmp_db moved from {move[0]} to {move[1]} before the failure."
     if run.get("phase") == "landed":
         summary += " GitHub's main has the change; it goes live with GitHub's main."
     return {"status": "failed", "summary": summary}
@@ -633,7 +639,9 @@ def queue(spec: Dict[str, Any]) -> str:
 
     A spec whose head is stored already is not written again, so a retried activity does not deploy twice; for
     GitHub's main, which the watcher queues again after a ``postponed`` result, that holds while its run is queued. A
-    different head replaces a run still queued; a run past that is kept, and the call raises.
+    different head replaces a run still queued; a run past that is kept, and the call raises. The replacing run starts
+    where the replaced one's migration steps left rmp_db: it keeps that run's ``schema`` and ``migrate.out``. Any other
+    new run starts without the file, since the run that left it ended with a result that named the move.
     """
     task = spec["task_id"]
     path, state = spec_file(task), state_file(task)
@@ -643,9 +651,13 @@ def queue(spec: Dict[str, Any]) -> str:
     if run is not None and run.get("phase") != "queued":
         raise RuntimeError(f"a deploy of {task} is in progress")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if run is None:
+        with suppress(OSError):
+            migrate_out(task).unlink()
     write_json(path, spec)
     write_json(state, {"phase": "queued", "queued_at": datetime.now(timezone.utc).isoformat(), "attempt": 0,
-                       "launches": 0, "started": 0, "escapes": 0})
+                       "launches": 0, "started": 0, "escapes": 0,
+                       **({"schema": run["schema"]} if run and run.get("schema") else {})})
     return f"aura-deploy-{task}"
 
 
@@ -810,11 +822,11 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
     """End the dead runs, under the launch lock and only while no deploy unit runs; (task, spec, result) for each
     to report, nothing when the lock is held or a unit runs.
 
-    A dead run still ``queued`` or ``landed`` changed nothing: it ends ``failed`` (its unit ended before it started,
-    or before it finished), with ``result.json`` written and its state removed. One in a phase from ``applying`` on
-    may have left the host mid-change, and its state holds the only record of ``old``: it is kept, with
-    ``dead_noted``, and reported ``stuck`` once; nothing else deploys until it is resumed by hand (specs/WP-09.md §0),
-    and whoever does that removes its state."""
+    A dead run still ``queued`` or ``landed`` changed nothing but rmp_db, if a migration step of it ran: it ends
+    ``failed`` (its unit ended before it started, or before it finished), with ``result.json`` written and its state
+    removed. One in a phase from ``applying`` on may have left the host mid-change, and its state holds the only record
+    of ``old``: it is kept, with ``dead_noted``, and reported ``stuck`` once; nothing else deploys until it is resumed
+    by hand (specs/WP-09.md §0), and whoever does that removes its state. Either summary names a move of rmp_db."""
     if not RUNS_DIR.is_dir():
         return []
     fd = os.open(RUNS_DIR / ".launch.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -836,7 +848,8 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
                 result = {"status": "stuck", "source": source, "head": spec.get("head"),
                           "summary": f"The deploy unit ended {MAX_ATTEMPTS} times in phase {run['phase']} with the "
                           f"live main at {now[:12]}, moved from {run['old'][:12]} and not verified (see {log}); "
-                          "nothing else deploys until it is resumed by hand (specs/WP-09.md §0)."}
+                          "nothing else deploys until it is resumed by hand (specs/WP-09.md §0)."
+                          + schema_note(task, run)}
                 write_json(state_file(task), {**run, "dead_noted": True})
             else:
                 how = "started" if _deaths(run)[0] >= MAX_ATTEMPTS else "finished"
@@ -845,7 +858,7 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
                 if run.get("phase") == "landed":
                     summary += " GitHub's main has the change; it goes live with GitHub's main."
                 result = {"status": "failed", "source": source, "head": spec.get("head"), "ci": spec.get("ci"),
-                          "summary": summary}
+                          "summary": summary + schema_note(task, run)}
                 write_json(spec_file(task).with_name("result.json"), result)
                 state_file(task).unlink()
                 drop_web_venv_copy(task)
@@ -862,9 +875,10 @@ def abort_run(task_id: str) -> str:
     ``/root/.openclaw/rmp/venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'``.
 
     Under the launch lock, taken blocking so it waits out a launch, it stops the run's unit, then reads its phase. A
-    run still ``queued`` or ``landed`` has changed nothing: it ends ``failed`` in ``result.json`` and its state is
-    removed; for GitHub's main, ``NOT_RETRIED`` then keeps the watcher from queueing that head again. A run in a later
-    phase keeps its state, and the next idle pass resumes it. What it did, in a sentence."""
+    run still ``queued`` or ``landed`` has changed nothing but rmp_db, if a migration step of it ran: it ends
+    ``failed`` in ``result.json``, which names that move, and its state is removed; for GitHub's main, ``NOT_RETRIED``
+    then keeps the watcher from queueing that head again. A run in a later phase keeps its state, and the next idle pass
+    resumes it. What it did, in a sentence."""
     if not RUNS_DIR.is_dir():
         return f"There is no deploy run of {task_id}; nothing was done."
     fd = os.open(RUNS_DIR / ".launch.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -890,7 +904,8 @@ def abort_run(task_id: str) -> str:
         if phase == "landed":
             summary += " GitHub's main has the change; it goes live with GitHub's main."
         write_json(spec_file(task_id).with_name("result.json"),
-                   {"status": "failed", "source": _source(task_id, spec), "head": spec.get("head"), "summary": summary})
+                   {"status": "failed", "source": _source(task_id, spec), "head": spec.get("head"),
+                    "summary": summary + schema_note(task_id, run)})
         state_file(task_id).unlink()
         drop_web_venv_copy(task_id)
         drop_dist_copy(task_id)
@@ -1881,6 +1896,17 @@ def _main_at(live: Path, commit: str) -> bool:
 
 
 def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] = print) -> Optional[Dict[str, Any]]:
+    """The deploy unit's work (``_self_deploy``): the result to record, or None while the run waits. Whatever ends a
+    run whose migration steps moved rmp_db, its summary says so: ``deployed`` and ``rolled_back`` in sentences of their
+    own, every other result here (``schema_note``), so that no result added later can leave it out."""
+    result = _self_deploy(spec, host, log)
+    if result is not None and result["status"] not in ("deployed", "rolled_back"):
+        task = spec["task_id"]
+        result["summary"] += schema_note(task, _read_json(state_file(task)) or {})
+    return result
+
+
+def _self_deploy(spec: Dict[str, Any], host: Host, log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
     """The deploy unit's work. Returns the result to record, or None while the run waits: its head has revisions that
     may not be written now (``_waits_before_lock``), the code-reload lock stayed held, less than ``APPLY_RESERVE_SEC``
     of the unit's time is left, another canary kept the host canary lock for ``CANARY_LOCK_WAIT_SEC`` (before a first
@@ -2135,7 +2161,27 @@ def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     return {"status": "deployed", **_shipped(host, run), "canary": checked["canary"],
             **({"canary_reason": reason} if reason else {}), "units": units, "new_failing": new_failing,
             "summary": f"Deployed {head[:12]} to main. Restarted {', '.join(restarted) or 'nothing'}; health and "
-            f"readiness passed and {canary}.{tightened}{_replay_note(run)}{installs}"}
+            f"readiness passed and {canary}.{_schema_sentences(task, run)}{tightened}{_replay_note(run)}{installs}"}
+
+
+def _schema_sentences(task: str, run: Dict[str, Any]) -> str:
+    """What a deployed run's summary says of rmp_db: the move its migration steps made, or that they left a database
+    ahead of this tree as it is; and how far it is from the head's fingerprint. "" when none of these holds."""
+    position, said = _position(task, run), ""
+    if position is None:
+        return said
+    move, ahead, seconds = _moved(position), position["state"] == "ahead", [took for _, took in position["applied"]]
+    if move:
+        said = (f" rmp_db moved from {move[0]} to {move[1]} before the switch ({len(seconds)} "
+                f"revision{'' if len(seconds) == 1 else 's'}, {sum(seconds):.1f} s)")
+        said += f"; this tree does not have {move[1]}." if ahead else "."
+    elif ahead:
+        said = f" rmp_db is at {position['to']}, which this tree does not have; no revision ran."
+    drift = [line for line in position["drift"] if not line.endswith(" (allowed)")]
+    if drift:
+        said += (f" rmp_db differs from the head's head.json in {len(drift)} way{'' if len(drift) == 1 else 's'} (the "
+                 "migrate: drift: lines in deploy.log).")
+    return said
 
 
 def _replay_note(run: Dict[str, Any]) -> str:
@@ -2159,7 +2205,7 @@ def _prune_venvs(host: Host, run: Dict[str, Any], log: Callable[[str], None]) ->
 
 
 def _shipped(host: Host, run: Dict[str, Any]) -> Dict[str, Any]:
-    return {"old": run["old"], "head": run["head"], "restarted": run["affected"],
+    return {"old": run["old"], "head": run["head"], "restarted": run["affected"], "schema": run.get("schema"),
             "commits": _subjects(host.live, run["old"], run["head"]), **({"pr": run["pr"]} if run.get("pr") else {})}
 
 
@@ -2210,11 +2256,14 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
         github_now = f"on GitHub the revert waits in {published['pr']['url']} (its test check is {published['check']})"
     else:
         github_now = f"the revert is not on GitHub yet ({published['error']})"
+    move = schema_move(task, run)
+    schema = (f" rmp_db stays at {move[1]}, ahead of the reverted code (ordering rule 17); no PR that adds a revision "
+              f"merges until the one that re-lands {move[1]}'s revision files (rule 46)." if move else "")
     shutil.rmtree(_web_venv_failed(task), ignore_errors=True)
     drop_web_venv_copy(task)
     return {"status": "rolled_back", **_shipped(host, run), "revert": revert, "revert_pr": published, "error": failure,
             "summary": f"Deploying {head[:12]} failed its checks ({failure}){reverted}; {health}; {github_now}."
-            f"{_replay_note(run)}"}
+            f"{_replay_note(run)}{schema}"}
 
 
 def _reverted(live: Path, task: str, run: Dict[str, Any]) -> bool:

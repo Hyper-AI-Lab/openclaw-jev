@@ -90,14 +90,19 @@ async def finish(spec: dict, result: dict) -> None:
         log(f"starting the reply run workflow-{task_id} failed ({str(exc)[:300]})")
 
 
-def postponed(run: dict) -> dict:
-    """The result of a run Aura kept busy for two hours; a reviewed run that landed is on GitHub's main already."""
+def postponed(task: str, run: dict) -> dict:
+    """The result of a run Aura kept busy for two hours; a reviewed run that landed is on GitHub's main already. It
+    ends with where the run's migration steps moved rmp_db, if they did, and with what the run waited for while Aura
+    was idle, so the note does not blame those hours on her work."""
+    more = deploy.schema_note(task, run)
+    if run.get("waiting"):
+        more += f" While Aura was idle, the deploy was waiting for: {run['waiting']}."
     if run.get("phase") == "landed":
         return {"status": "postponed", "summary": "Aura was still busy 2 hours after this deploy was queued, so "
                 "nothing was deployed here; GitHub's main has the change, and it goes live with GitHub's main once "
-                "Aura is idle."}
+                f"Aura is idle.{more}"}
     return {"status": "postponed", "summary": "Aura was still busy 2 hours after this deploy was queued, so nothing "
-            "was deployed; main is unchanged."}
+            f"was deployed; main is unchanged.{more}"}
 
 
 def record(spec_path: str, spec: dict, result: dict) -> int:
@@ -178,7 +183,7 @@ def checked_in(spec_path: str, spec: dict, run: dict, postpone: bool) -> int:
             if not held:
                 log(f"waiting: {deploy.CODE_RELOAD_LOCK} is held; the run stays queued")
                 return 0
-            return record(spec_path, spec, postponed(run))
+            return record(spec_path, spec, postponed(spec["task_id"], run))
     what = "GitHub's main" if spec.get("source") == "github" else f"{spec['head'][:12]} over {spec['old'][:12]}"
     log(f"deploying {what}")
     try:
