@@ -2059,7 +2059,7 @@ def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
                      log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
     """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count, the
     migration step (``_migrate``), the reserve again, since the step can run for long, and the count again for a change
-    that leaves ``rmp-api`` running, since only a window that stops it counts once more (``_switch``), then
+    that stops units but not ``rmp-api``, since only a window that stops it counts once more (``_switch``), then
     ``applying`` (with the venv plan, which the log names too) and the change. A resumed run still at ``old`` that
     waits here, or whose step raises, goes back to its phase before ``applying`` (``_back_before_applying``), so a
     failed step is an attempt."""

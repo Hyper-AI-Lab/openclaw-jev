@@ -78,6 +78,8 @@ venv/bin/python -m app.production.backup_manifest verify "$NEWEST"    # prints n
 cd /root/.openclaw/rmp && venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'
 ```
 
+The job's task then closes itself within about 4 hours, with a note that its deploy never reported back.
+
 **A revision that is applied already can be waited for again,** because a new run does not know what an earlier run applied. That happens to a head that is queued again after `postponed`, and to the PR that re-lands the files of a rolled-back revision PR. Both meet the window and both backup waits; the window's end, or a fresh verified backup, ends them.
 
 **Before a revision PR merges,** take the fresh verified backup in an idle window and merge within 2 hours of it. When its data revision is not applied 4 hours after that backup, take another.
