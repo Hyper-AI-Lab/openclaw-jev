@@ -11,8 +11,7 @@ pytest_plugins = ["tests.postgres_fixture"]
 REPO = Path(__file__).resolve().parents[1]
 TEXT = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 PINNED = re.compile(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}")
-URL_PASSWORD = re.compile(r"://[^\s/@:]+:[^\s/@]+@")
-INTEGRATION_TEST = "python -m pytest tests/test_deep_index_integration.py"
+URL_PASSWORD = re.compile(r"://[^\s/@:]*:[^\s/@]+@")
 
 
 @pytest.fixture
@@ -34,6 +33,7 @@ def test_the_services_are_pinned_by_digest_and_waited_for(job):
 
 
 def test_ci_runs_productions_qdrant(job):
+    """A Qdrant upgrade re-pins ci.yml too; after WP-16's token swap only Kirill can push that half (rule 25)."""
     production = re.search(r'^IMAGE="(.+)"$', (REPO / "ops" / "start_qdrant.sh").read_text(), re.M).group(1)
     assert job["services"]["qdrant"]["image"].split("@")[0] == production
 
@@ -44,18 +44,26 @@ def test_the_postgres_tests_are_required_and_use_the_service(request, job):
     server = fixture.external_server(job["env"]["RMP_PG_IT_URL"])
     assert job["services"]["postgres"]["ports"] == [f"{server.port}:5432"]
     assert job["env"]["RMP_PG_IT_REQUIRED"] == "1"
+    # Set once, for the whole job, and read by the step that runs every test.
+    assert TEXT.count("RMP_PG_IT_URL") == TEXT.count("RMP_PG_IT_REQUIRED") == 1
+    assert {"name": "Unit tests", "run": "python -m pytest tests/ -q"} in job["steps"]
 
 
 def test_only_the_integration_step_reaches_qdrant(job):
-    """RMP_QDRANT_IT=1 switches the deep-index stub off and lifts the guard's Qdrant ports for a whole run."""
+    """RMP_QDRANT_IT=1 switches the deep-index stub off and lifts the guard's Qdrant ports for a whole run, so that run
+    holds the integration test alone, and its result is the step's."""
     steps = [step for step in job["steps"] if "RMP_QDRANT_IT" in step.get("env", {})]
     assert [step["env"] for step in steps] == [{"RMP_QDRANT_IT": "1"}] and TEXT.count("RMP_QDRANT_IT") == 1
-    runs = [line for line in steps[0]["run"].splitlines() if "pytest" in line]
-    assert len(runs) == 1 and runs[0].startswith(INTEGRATION_TEST)
+    assert set(steps[0]) == {"name", "env", "run"}
+    ready, test = steps[0]["run"].splitlines()
+    assert ready.startswith("curl -fsS ") and ready.endswith("/readyz")
+    assert test == "python -m pytest tests/test_deep_index_integration.py -q -rs"
 
 
 def test_the_check_the_deploy_waits_for_is_test_on_main(workflow):
-    assert list(workflow["jobs"]) == ["test"] and "name" not in workflow["jobs"]["test"]
+    assert list(workflow["jobs"]) == ["test"]
+    # No name, matrix, condition or continue-on-error: the check is called `test` and fails when a step fails.
+    assert set(workflow["jobs"]["test"]) == {"runs-on", "services", "env", "steps"}
     # YAML 1.1 reads the key `on` as true.
     assert workflow[True]["push"] == {"branches": ["main"]}
 
