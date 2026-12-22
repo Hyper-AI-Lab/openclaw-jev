@@ -50,7 +50,7 @@ This is RMP, the orchestration layer behind Aura, Kirill's assistant. You work o
 
 - `main` is protected: nothing is pushed to it, and a pull request merges only when CI's `test` check passed.
 - Work on a branch named `aura/<topic>`, run the tests, then `aura-github push` and `aura-github gh pr create` with a title and a body that says what changed and how you tested it. Tell Aura the pull request's URL.
-- To wait for CI, run `aura-github gh pr checks <number> --watch`. If CI fails, fix the same branch. A failure in the step `Initialize containers` is not your change: a service image was not pulled or did not start, and an empty commit on the branch runs CI again.
+- To wait for CI, run `aura-github gh pr checks <number> --watch`. If CI fails, fix the same branch. A failure in the step `Initialize containers` is not your change, unless it edits `ci.yml`: a service image was not pulled or did not start, and an empty commit on the branch runs CI again.
 - Merge only when Aura approves, with `aura-github gh pr merge <number> --squash`. RMP then deploys GitHub's `main` once CI passed on it and Aura is idle.
 - Run focused tests for what you changed; CI runs the full suite on the pull request.
 - Only a change to this repository needs a pull request. A one-off script or analysis Aura asks for stays in the workspace, uncommitted.
