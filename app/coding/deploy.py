@@ -17,6 +17,13 @@ idle count until the units started, stops the affected units, the API first with
 venv link at the new venv, fast-forwards the live ``main`` to GitHub's, reconciles the mirrors in full, applies
 OpenClaw's model policy and dist patches when they changed and starts the units again, then checks health, readiness
 (like with like: only a check that passed before can fail it) and a canary.
+Before the units stop, it brings rmp_db to the head's schema with the head's migrations (``app.db.migrate``), under the
+lock, after the final idle count; a migration that cannot run now makes the run wait, and one that fails is an error
+before the change. When the head adds or edits revision files this run has not applied, the run waits, before it takes
+the lock and before it builds or copies a venv, out the backup window, for a backup newer than 28 h without problems,
+and, for a data revision, for one newer than 4 h; a head that only deletes revision files waits for none of these. An
+approved change of Aura's that touches the revisions or the tools that apply and judge them is blocked before it lands.
+Every result but deployed and rolled_back, which have their own sentence, says where a step of this run moved rmp_db.
 It never installs a unit file; the result names the changed ones. On failure it reverts the live ``main`` the same
 way at once, the tree first and the venv after, then OpenClaw's dist and policy, lands the revert on GitHub as a pull
 request of its own whatever that window did, then checks health again. Each phase is written to the run's state as
@@ -41,16 +48,17 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, time as clock_time, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 from app.coding import deploy_checks, github, venvs, verify, workspace
 from app.coding.units import CLAUDE_BIN, CODE_ROOT, CODER_USER, JOBS_DIR, MANAGED_SETTINGS, RUNS_DIR
 from app.config import OPENCLAW_HOME, _read_settings_file
-from app.production import coding_readiness
+from app.db import revision_kind
+from app.production import backup_manifest, coding_readiness
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +87,33 @@ MAX_ATTEMPTS = 3
 REPLAY_TIMEOUT_SEC = 300
 # The replay's error for a running workflow whose type the head no longer registers.
 UNREGISTERED = "type not registered at head"
+# The step that brings rmp_db to the head's schema before the change (``_migrate``) runs the head's own wrapper,
+# app/db/migrate.py, at most this long. A head that has ``MIGRATIONS_ENV`` has the wrapper; ``MIGRATE_NOT_NOW`` is its
+# exit code when it may not write now (a ``pg_dump``, the backup window, another run), which the deploy waits out.
+MIGRATE_TIMEOUT_SEC = 1800
+MIGRATIONS_ENV = "app/db/migrations/env.py"
+MIGRATE_NOT_NOW = 75
+# The wrapper's lines a run's position of rmp_db is read from (``_step_answer``): the database's state with its revision
+# or ``none``, each revision as it commits (or the baseline's stamp), and last the result as JSON.
+MIGRATE_STATE = re.compile(r"^migrate: state (\S+) (\S+)(?: \(under the lock\))?\n", re.MULTILINE)
+MIGRATE_COMMITTED = re.compile(r"^migrate: committed (\S+) \((?:stamp|(\d+(?:\.\d+)?) s)\)$", re.MULTILINE)
+MIGRATE_RESULT = "migrate-result: "
+# A head that adds or edits a file here has a revision for the step to write, unless this run's steps wrote it already.
+REVISIONS = "app/db/migrations/versions/"
+# When the nightly backup runs; the step writes nothing meanwhile.
+BACKUP_WINDOW_UTC = (clock_time(3, 0), clock_time(3, 45))
+# How old the newest backup may be before the lock for a head with revisions to write, and for one with a data revision
+# among them (``_write_wait``): two hours inside the 30 h and 6 h the step itself asks for. Between this check and the
+# step lie the venv build, the copies of the web backends' venv and of OpenClaw's dist, the wait for the code-reload
+# lock, the readiness baseline, the replays and the wait for the canary lock: the step starts at most
+# DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC + CANARY_LOCK_WAIT_SEC (97 min) after its unit did.
+BACKUP_PRECHECK_MAX_AGE_H = 28
+DATA_PRECHECK_MAX_AGE_H = 4
+# The revisions and the tools that apply and judge them, which no approved change of Aura's may touch
+# (``_schema_files``), and the runbook that says how a schema change ships and how a wait for a backup ends.
+SCHEMA_SOURCES = ("app/db/migrations", "app/db/migrate.py", "app/db/revision_kind.py", "app/db/fingerprint.py",
+                  "app/db/fingerprint.sql")
+SCHEMA_RUNBOOK = "docs/runbooks/schema-migrations.md"
 # (path or directory prefix, services restarted when it changes); docs, tests and ops restart nothing.
 SERVICE_PATHS = (
     ("app/", ("rmp-api", "rmp-worker")),
@@ -480,11 +515,110 @@ def write_json(path: Path, data: Dict[str, Any]) -> None:
         raise
 
 
+def migrate_out(task_id: str) -> Path:
+    """What the run's last migration step printed, written as it runs, so it survives any kill of the step or of the
+    unit; it stays until a new run of the task is queued."""
+    return RUNS_DIR / task_id / "migrate.out"
+
+
+def _schema_parts(schema: Any) -> Dict[str, Any]:
+    """The well-formed parts of ``schema`` in the shape of the wrapper's result: ``state``, ``from``, ``to`` and
+    ``error``, each a string or None; ``applied``, its ``[revision, seconds]`` pairs; ``drift``, its lines."""
+    schema = schema if isinstance(schema, dict) else {}
+    applied, drift = schema.get("applied"), schema.get("drift")
+    return {**{key: schema[key] if _text(schema.get(key)) else None for key in ("state", "from", "to", "error")},
+            "applied": [pair for pair in applied if isinstance(pair, list) and len(pair) == 2 and _text(pair[0])
+                        and isinstance(pair[1], (int, float)) and 0 <= pair[1] <= MIGRATE_TIMEOUT_SEC]
+            if isinstance(applied, list) else [],
+            "drift": [line for line in drift if _text(line)] if isinstance(drift, list) else []}
+
+
+def _migrate_result(line: str) -> Optional[Dict[str, Any]]:
+    """The wrapper's result in its ``migrate-result:`` line; None when the line is not one JSON object of its shape."""
+    try:
+        result = json.loads(line.removeprefix(MIGRATE_RESULT))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(result, dict) or not {"from", "to", "applied", "drift", "error"} <= result.keys():
+        return None
+    parts = _schema_parts(result)
+    return parts if all(result.get(key) == part for key, part in parts.items()) else None
+
+
+def _step_answer(text: str, error: Optional[str], log: Optional[Callable[[str], None]]) -> Dict[str, Any]:
+    """What one step's output ``text`` says of rmp_db: the wrapper's result when it reads. Otherwise (a kill cut its
+    line off, or a later wrapper prints another shape; one ``log`` line names it) what the ``migrate: state`` and
+    ``migrate: committed`` lines say, without ``drift``, and with ``error`` only when it is given."""
+    states = [(state, None if revision == "none" else revision) for state, revision in MIGRATE_STATE.findall(text)]
+    state = states[-1][0] if states else None
+    line = next((line for line in reversed(text.splitlines()) if line.startswith(MIGRATE_RESULT)), None)
+    result = _migrate_result(line) if line else None
+    if result:
+        return {**result, "state": result["state"] or state}
+    if line and log:
+        log(f"ignored a result line of the migration step that does not read: {line[:100]}")
+    start, committed = states[0][1] if states else None, MIGRATE_COMMITTED.findall(text)
+    return {"state": state, "from": start, "to": committed[-1][0] if committed else start,
+            "applied": [[revision, float(seconds)] for revision, seconds in committed if seconds],
+            **({"error": error} if error else {})}
+
+
+def _fold(schema: Any, text: str, error: Optional[str] = None,
+          log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """The run's position of rmp_db: ``schema``, the saved one, with what a step's output ``text`` says
+    (``_step_answer``) folded in. The text comes from the head's wrapper and this reader is the live tree's, so no
+    line is trusted and nothing here raises.
+
+    The first known ``from`` is kept and no null replaces a known ``to``, so neither a step that finds the database at
+    head nor one that fails before its state line erases a move; ``state``, ``drift`` and ``error`` are the newest
+    said, a result's null error included; each revision counts once, so folding a text again changes nothing."""
+    saved, step = _schema_parts(schema), _step_answer(text, error, log)
+    applied = dict(saved["applied"])
+    for revision, seconds in step["applied"]:
+        applied.setdefault(revision, seconds)
+    return {"state": step["state"] or saved["state"], "from": saved["from"] or step["from"],
+            "to": step["to"] or saved["to"], "applied": [[revision, seconds] for revision, seconds in applied.items()],
+            "drift": step.get("drift", saved["drift"]), "error": step.get("error", saved["error"])}
+
+
+def _position(task_id: str, run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Where this run's migration steps left rmp_db, read only: its saved ``schema`` with ``migrate.out`` folded in,
+    which a launch that died without a word never did; None when no step ran. It never raises, since every ending of a
+    run reads it: a file that cannot be read means no more than the saved ``schema`` is known."""
+    saved, out = run.get("schema"), migrate_out(task_id)
+    try:
+        return _fold(saved, out.read_text(encoding="utf-8", errors="replace"), log=logger.warning)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        logger.warning("Reading %s failed, so only the run's saved schema position is known: %s", out, exc)
+    return _schema_parts(saved) if isinstance(saved, dict) else None
+
+
+def _moved(position: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """``position``'s (from, to) when both are known and differ, else None."""
+    start, end = (position["from"], position["to"]) if position else (None, None)
+    return (start, end) if start and end and start != end else None
+
+
+def schema_move(task_id: str, run: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """The revisions (from, to) this run's migration steps moved rmp_db between; None when no move is known."""
+    return _moved(_position(task_id, run))
+
+
+def schema_note(task_id: str, run: Dict[str, Any]) -> str:
+    """The sentence that names this run's schema move in a summary without one of its own; "" when none is known."""
+    move = schema_move(task_id, run)
+    if move is None:
+        return ""
+    return f" rmp_db moved from {move[0]} to {move[1]} during this run and stays there (ordering rule 17)."
+
+
 def record_attempt(task_id: str, error: str) -> Optional[Dict[str, Any]]:
     """Count an error before the change (an exception or ``SIGTERM`` before ``applying``, when nothing on the host has
-    changed): the attempt and its error go into the run's state, quietly, and the launcher relaunches the run through
-    the gate. The ``MAX_ATTEMPTS``-th ends the run: its ``failed`` result. None while the run is retried, or when it has
-    no state."""
+    changed but rmp_db, by a migration step): the attempt and its error go into the run's state, quietly, and the
+    launcher relaunches the run through the gate. The ``MAX_ATTEMPTS``-th ends the run: its ``failed`` result, which
+    names a move of rmp_db. None while the run is retried, or when it has no state."""
     path = state_file(task_id)
     run = _read_json(path)
     if run is None:
@@ -495,7 +629,13 @@ def record_attempt(task_id: str, error: str) -> Optional[Dict[str, Any]]:
                       "ended": run.get("started", run.get("launches", 0))})
     if attempt < MAX_ATTEMPTS:
         return None
-    summary = f"The deploy failed {attempt} times before changing anything (last: {error[:300]}); main is unchanged."
+    # A step that ran may have changed the database, also when it failed: a revision can commit part of what it does.
+    position = _position(task_id, run)
+    summary = (f"The deploy failed {attempt} times before changing {'anything' if position is None else 'the code'} "
+               f"(last: {error[:300]}); main is unchanged.")
+    move = _moved(position)
+    if move:
+        summary += f" rmp_db moved from {move[0]} to {move[1]} before the failure."
     if run.get("phase") == "landed":
         summary += " GitHub's main has the change; it goes live with GitHub's main."
     return {"status": "failed", "summary": summary}
@@ -506,7 +646,9 @@ def queue(spec: Dict[str, Any]) -> str:
 
     A spec whose head is stored already is not written again, so a retried activity does not deploy twice; for
     GitHub's main, which the watcher queues again after a ``postponed`` result, that holds while its run is queued. A
-    different head replaces a run still queued; a run past that is kept, and the call raises.
+    different head replaces a run still queued; a run past that is kept, and the call raises. The replacing run starts
+    where the replaced one's migration steps left rmp_db: it keeps that run's ``schema`` and ``migrate.out``. Any other
+    new run starts without the file, since the run that left it ended with a result that named the move.
     """
     task = spec["task_id"]
     path, state = spec_file(task), state_file(task)
@@ -516,9 +658,13 @@ def queue(spec: Dict[str, Any]) -> str:
     if run is not None and run.get("phase") != "queued":
         raise RuntimeError(f"a deploy of {task} is in progress")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if run is None:
+        with suppress(OSError):
+            migrate_out(task).unlink()
     write_json(path, spec)
     write_json(state, {"phase": "queued", "queued_at": datetime.now(timezone.utc).isoformat(), "attempt": 0,
-                       "launches": 0, "started": 0, "escapes": 0})
+                       "launches": 0, "started": 0, "escapes": 0,
+                       **({"schema": run["schema"]} if run and run.get("schema") else {})})
     return f"aura-deploy-{task}"
 
 
@@ -683,11 +829,11 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
     """End the dead runs, under the launch lock and only while no deploy unit runs; (task, spec, result) for each
     to report, nothing when the lock is held or a unit runs.
 
-    A dead run still ``queued`` or ``landed`` changed nothing: it ends ``failed`` (its unit ended before it started,
-    or before it finished), with ``result.json`` written and its state removed. One in a phase from ``applying`` on
-    may have left the host mid-change, and its state holds the only record of ``old``: it is kept, with
-    ``dead_noted``, and reported ``stuck`` once; nothing else deploys until it is resumed by hand (specs/WP-09.md §0),
-    and whoever does that removes its state."""
+    A dead run still ``queued`` or ``landed`` changed nothing but rmp_db, if a migration step of it ran: it ends
+    ``failed`` (its unit ended before it started, or before it finished), with ``result.json`` written and its state
+    removed. One in a phase from ``applying`` on may have left the host mid-change, and its state holds the only record
+    of ``old``: it is kept, with ``dead_noted``, and reported ``stuck`` once; nothing else deploys until it is resumed
+    by hand (specs/WP-09.md §0), and whoever does that removes its state. Either summary names a move of rmp_db."""
     if not RUNS_DIR.is_dir():
         return []
     fd = os.open(RUNS_DIR / ".launch.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -709,7 +855,8 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
                 result = {"status": "stuck", "source": source, "head": spec.get("head"),
                           "summary": f"The deploy unit ended {MAX_ATTEMPTS} times in phase {run['phase']} with the "
                           f"live main at {now[:12]}, moved from {run['old'][:12]} and not verified (see {log}); "
-                          "nothing else deploys until it is resumed by hand (specs/WP-09.md §0)."}
+                          "nothing else deploys until it is resumed by hand (specs/WP-09.md §0)."
+                          + schema_note(task, run)}
                 write_json(state_file(task), {**run, "dead_noted": True})
             else:
                 how = "started" if _deaths(run)[0] >= MAX_ATTEMPTS else "finished"
@@ -718,7 +865,7 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
                 if run.get("phase") == "landed":
                     summary += " GitHub's main has the change; it goes live with GitHub's main."
                 result = {"status": "failed", "source": source, "head": spec.get("head"), "ci": spec.get("ci"),
-                          "summary": summary}
+                          "summary": summary + schema_note(task, run)}
                 write_json(spec_file(task).with_name("result.json"), result)
                 state_file(task).unlink()
                 drop_web_venv_copy(task)
@@ -732,12 +879,13 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
 
 def abort_run(task_id: str) -> str:
     """Abort a deploy run by hand, as root:
-    ``/root/.openclaw/rmp/venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'``.
+    ``cd /root/.openclaw/rmp && venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'``.
 
     Under the launch lock, taken blocking so it waits out a launch, it stops the run's unit, then reads its phase. A
-    run still ``queued`` or ``landed`` has changed nothing: it ends ``failed`` in ``result.json`` and its state is
-    removed; for GitHub's main, ``NOT_RETRIED`` then keeps the watcher from queueing that head again. A run in a later
-    phase keeps its state, and the next idle pass resumes it. What it did, in a sentence."""
+    run still ``queued`` or ``landed`` has changed nothing but rmp_db, if a migration step of it ran: it ends
+    ``failed`` in ``result.json``, which names that move, and its state is removed; for GitHub's main, ``NOT_RETRIED``
+    then keeps the watcher from queueing that head again. A run past ``landed`` keeps its state, and the next idle pass
+    resumes it. What it did, in a sentence."""
     if not RUNS_DIR.is_dir():
         return f"There is no deploy run of {task_id}; nothing was done."
     fd = os.open(RUNS_DIR / ".launch.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -763,7 +911,8 @@ def abort_run(task_id: str) -> str:
         if phase == "landed":
             summary += " GitHub's main has the change; it goes live with GitHub's main."
         write_json(spec_file(task_id).with_name("result.json"),
-                   {"status": "failed", "source": _source(task_id, spec), "head": spec.get("head"), "summary": summary})
+                   {"status": "failed", "source": _source(task_id, spec), "head": spec.get("head"),
+                    "summary": summary + schema_note(task_id, run)})
         state_file(task_id).unlink()
         drop_web_venv_copy(task_id)
         drop_dist_copy(task_id)
@@ -1059,6 +1208,17 @@ class Host:
             return {"error": result.get("error") or f"exit {run.returncode}"}
         return result
 
+    def migrate(self, tree: Path, python: Path, out: Path) -> int:
+        """Bring rmp_db to ``tree``'s schema with its own wrapper (``app.db.migrate``) on ``python``; the wrapper's
+        exit code. What it prints goes to ``out`` as it runs, so a kill of the step or of this unit leaves it there;
+        after ``MIGRATE_TIMEOUT_SEC`` the wrapper is killed. The database is this unit's own ``DATABASE_URL``. No flag
+        that lifts one of the wrapper's guards is ever passed: a deploy writes only over a recent backup, and an rmp_db
+        without tables is an incomplete restore or a wrong URL here, never one to build."""
+        with open(out, "wb", opener=lambda name, flags: os.open(name, flags, 0o600)) as printed:
+            return subprocess.run([str(python), "-m", "app.db.migrate", "upgrade", "--json"], cwd=tree,
+                                  env={**os.environ, "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"},
+                                  stdout=printed, stderr=subprocess.STDOUT, timeout=MIGRATE_TIMEOUT_SEC).returncode
+
     def _openclaw_step(self, argv: List[str], timeout: float, failure: str) -> str:
         """Run one of OpenClaw's steps from the live tree, which is the change's (or the revert's) by now: its output,
         or ``failure`` with the end of what it printed when it exits non-zero."""
@@ -1294,6 +1454,158 @@ def _replay_live(host: Host, task: str, run: Dict[str, Any], head: str, target: 
     if run.get("merge"):
         summary += " GitHub's main has the change; it goes live with GitHub's main."
     return {"status": "blocked", **({"pr": run["pr"]} if run.get("pr") else {}), "summary": summary}
+
+
+def _wait(task: str, run: Dict[str, Any], reason: str, log: Callable[[str], None]) -> None:
+    """Log what the run waits for and keep it in its state (``waiting``), for the note of a run that is postponed."""
+    log(f"waiting: {reason}")
+    _save(task, run, waiting=reason)
+
+
+def _utcnow() -> datetime:
+    """The clock of the check before the lock, for the backup window and the backups' ages alike."""
+    return datetime.now(timezone.utc)
+
+
+def _revision_files(changed: List[Tuple[str, str]], task: str, run: Dict[str, Any]) -> List[str]:
+    """The revision files the range adds or edits, all present at its head, less those of the revisions this run's
+    steps have committed (a file's stem is its revision's id). One the range deletes is not among them: the step leaves
+    a database ahead of its head as it is, so the revert of a revision waits for nothing."""
+    applied = {revision for revision, _ in (_position(task, run) or {"applied": []})["applied"]}
+    return [path for status, path in changed
+            if status in ("A", "M") and path.startswith(REVISIONS) and Path(path).stem not in applied]
+
+
+def _newest_backup(now: datetime) -> Tuple[Optional[float], str]:
+    """The age in hours of the newest backup when it is usable, one without problems (its files' sizes checked, not
+    their checksums); None when it is not or there is none. With it, the words a wait's reason says of it."""
+    root = backup_manifest.default_root()
+    try:
+        newest = backup_manifest.newest(root, now=now)
+        if newest is None:
+            return None, f"there is none under {root}"
+        age_h = (now - backup_manifest.stamped(newest.name)).total_seconds() / 3600
+        problems = backup_manifest.problems(newest, hashes=False)
+    except OSError as exc:
+        return None, f"{root} does not read ({exc.strerror or type(exc).__name__})"
+    except ValueError:
+        return None, f"the newest under {root} is {newest.name}, whose stamp is no time"
+    found = f"the newest under {root} is {newest.name}, {age_h:.1f} h old"
+    return (None, f"{found}, with problems: {'; '.join(problems)}") if problems else (age_h, found)
+
+
+def _write_wait(live: Path, head: str, files: List[str]) -> Optional[str]:
+    """Why the step may not write the revisions of ``files`` now, or None: the backup window, a newest backup that is
+    not usable or is too old, or one too old for the data revision among them, whose kind the wrapper's own reader gives
+    (a file without a kind is left to the wrapper, which refuses it)."""
+    now, (start, end) = _utcnow(), BACKUP_WINDOW_UTC
+    if start <= now.time() < end:
+        return f"the head adds or edits revision files and the backup runs {start:%H:%M}-{end:%H:%M} UTC"
+    age_h, found = _newest_backup(now)
+    if age_h is None or age_h > BACKUP_PRECHECK_MAX_AGE_H:
+        return (f"the head adds or edits revision files, which need a backup newer than {BACKUP_PRECHECK_MAX_AGE_H} h "
+                f"without problems before the lock (the step needs 30 h); {found}; a fresh verified backup "
+                f"({SCHEMA_RUNBOOK}) or the next nightly one without problems ends the wait")
+    if age_h > DATA_PRECHECK_MAX_AGE_H:
+        for path in files:
+            if revision_kind.kind_of(_git(live, "show", f"{head}:{path}")) == "data":
+                return (f"the head adds or edits the data revision {path}, which needs a backup newer than "
+                        f"{DATA_PRECHECK_MAX_AGE_H} h before the lock (the step needs 6 h); {found}; a fresh verified "
+                        f"backup ({SCHEMA_RUNBOOK}) or the nightly one ends the wait")
+    return None
+
+
+def _waits_before_lock(live: Path, task: str, run: Dict[str, Any], head: str, changed: List[Tuple[str, str]],
+                       log: Callable[[str], None]) -> bool:
+    """Whether the run waits because its head has revisions the step may not write now (``_write_wait``): asked before
+    it builds, copies or locks anything, so a wait of hours keeps no canary and no restore from running. Met in the
+    step instead, an old or incomplete backup would end the run ``failed`` after three launches. The check reads the
+    files, the run and the backups, not the database, so a run whose own steps did not apply a revision may wait for
+    one that is applied."""
+    files = _revision_files(changed, task, run)
+    reason = _write_wait(live, head, files) if files else None
+    if reason:
+        _wait(task, run, reason, log)
+    elif run.get("waiting"):
+        _save(task, run, waiting=None)
+    return bool(reason)
+
+
+def _still_waits(live: Path, spec: Dict[str, Any], run: Dict[str, Any], old: str, log: Callable[[str], None]) -> bool:
+    """Whether a run that was waiting (``waiting``) must wait before the lock again, by the live repository alone. It
+    is asked before any call to GitHub, whose errors would use up the attempts of a run that only waits. A reviewed run
+    whose live main moved, and a head that is live already, is not in the live repository or does not continue its
+    main, go on instead, to end as they do in any other launch."""
+    head = spec["head"] if spec.get("source") == "github" else run.get("merge") if old == spec["old"] else None
+    if not (run.get("waiting") and head and head != old and _is_ancestor(live, old, head)):
+        return False
+    return _waits_before_lock(live, spec["task_id"], run, head, changes(live, old, head), log)
+
+
+def _schema_files(live: Path, old: str, head: str) -> List[str]:
+    """The files of ``SCHEMA_SOURCES`` the range adds, edits or deletes, or whose type it changes; NUL-separated, so
+    that a name git would quote is among them."""
+    names = _git_bytes(live, "diff", "--name-only", "-z", "--no-renames", old, head, "--", *SCHEMA_SOURCES)
+    return [name for name in names.decode(errors="replace").split("\0") if name]
+
+
+def _step_error(printed: str) -> str:
+    """Why a step's wrapper stopped: its result's error, else the last line it printed."""
+    lines = [line.strip() for line in printed.splitlines() if line.strip() and not line.startswith(MIGRATE_RESULT)]
+    return _step_answer(printed, None, None).get("error") or (lines[-1] if lines else "it printed nothing")
+
+
+def _migrate(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[str]:
+    """The migration step: rmp_db brought to the head's schema by the head's own wrapper, its ``app/`` from ``git
+    archive`` in ``RUNS_DIR/<task>/migrate``, on the venv the head will run on (the run's planned target, else the one
+    the live link names). It runs before the change, while the old code still serves, which every revision allows
+    (ordering rule 17: a revision only adds), so a failure leaves the host as it was; a rollback never runs it. None
+    when rmp_db is at the head's schema, or ahead of it, or the head has no migrations; the reason when the wrapper may
+    not write now; anything else is raised, an error before the change.
+
+    Whatever ends the wrapper, what it printed is logged and folded into the run's ``schema``, on disk, before anything
+    else happens, so no relaunch and no kill loses a move of rmp_db (``_fold``)."""
+    live, head = host.live, run["head"]
+    if not tracked_files(live, head, MIGRATIONS_ENV):
+        return None
+    tree, out, plan = RUNS_DIR / task / "migrate", migrate_out(task), run.get("venv")
+    if out.exists():
+        # An earlier launch's, which a kill may have kept from reading it, and the wrapper's start empties it.
+        _save(task, run, schema=_position(task, run))
+    venv = plan["target"] if plan else os.path.realpath(live / "venv")
+    code: Optional[int] = None
+    error: Optional[str] = None
+    try:
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir(parents=True, mode=0o700)
+        with tarfile.open(fileobj=io.BytesIO(_git_bytes(live, "archive", "--format=tar", head, "app"))) as archive:
+            archive.extractall(tree, filter="data")
+        log(f"bringing rmp_db to the schema of {head[:12]} (its app.db.migrate upgrade, on {venv})")
+        try:
+            code = host.migrate(tree, Path(venv) / "bin" / "python", out)
+        except subprocess.TimeoutExpired:
+            error = f"the step was killed after {MIGRATE_TIMEOUT_SEC} s"
+        except Interrupted:
+            error = "the step was interrupted"
+            raise
+        finally:
+            # Without the file the step never started, and the error that says why is the one raised.
+            printed = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
+            for line in printed.splitlines():
+                log(line)
+            _save(task, run, schema=_fold(run.get("schema"), printed, error, log))
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+    if error:
+        raise RuntimeError(f"the migration step was killed after {MIGRATE_TIMEOUT_SEC} s; rmp_db at "
+                           f"{run['schema']['to'] or 'an unknown revision'}")
+    if code == MIGRATE_NOT_NOW:
+        return _step_error(printed)
+    if code != 0:
+        raise RuntimeError(f"the migration step failed (exit {code}): {_step_error(printed)}")
+    if run.get("waiting"):
+        _save(task, run, waiting=None)
+    return None
 
 
 def _canonical(link: Path, path: Union[str, Path]) -> str:
@@ -1591,26 +1903,38 @@ def _main_at(live: Path, commit: str) -> bool:
 
 
 def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] = print) -> Optional[Dict[str, Any]]:
-    """The deploy unit's work. Returns the result to record, or None while the run waits: the code-reload lock stayed
-    held, less than ``APPLY_RESERVE_SEC`` of the unit's time is left, another canary kept the host canary lock for
-    ``CANARY_LOCK_WAIT_SEC`` (before a first window or a resumed one), or a user task was active (or the idle count
-    failed) at the final check; the run then keeps its state, and the launcher's next pass tries again.
+    """The deploy unit's work (``_self_deploy``): the result to record, or None while the run waits. Whatever ends a
+    run whose migration steps moved rmp_db, its summary says so: ``deployed`` and ``rolled_back`` in sentences of their
+    own, every other result here (``schema_note``), so that no result added later can leave it out."""
+    result = _self_deploy(spec, host, log)
+    if result is not None and result["status"] not in ("deployed", "rolled_back"):
+        task = spec["task_id"]
+        result["summary"] += schema_note(task, _read_json(state_file(task)) or {})
+    return result
+
+
+def _self_deploy(spec: Dict[str, Any], host: Host, log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
+    """The deploy unit's work. Returns the result to record, or None while the run waits: its head has revisions that
+    may not be written now (``_waits_before_lock``), the code-reload lock stayed held, less than ``APPLY_RESERVE_SEC``
+    of the unit's time is left, another canary kept the host canary lock for ``CANARY_LOCK_WAIT_SEC`` (before a first
+    window or a resumed one), a user task was active (or the idle count failed) at the final check, or the migration
+    step may not write now (``_migrate``); the run then keeps its state, and the launcher's next pass tries again.
 
     ``source`` "github" deploys the spec's ``head``, a commit of GitHub's main that CI passed: one the live main already
     contains is ``unchanged``, and a live main with commits GitHub's main lacks is ``blocked``. Otherwise the spec's
     approved ``head``, over a live main still at its ``old``, lands through a pull request, the run's state records the
-    merge commit (``landed``), and exactly that commit is deployed once CI's test check passed on it. A change to a
-    readiness-hashed host file or to the Claude Code pin that is not installed on the host blocks the run
-    (``_install_blocked``): for GitHub's main right after those first checks; for a reviewed run before its hand-edit
-    check and its land, and again for its merge commit before the CI wait. The slow work, the land and the CI wait,
-    runs without the lock, and so do the build of the head's venv when the change moves the lock files
-    (``_build_venv``), the copy of the web backends' venv when their requirements change (``_copy_web_venv``) and the
-    copy of OpenClaw's dist when its patches change (``_copy_dist``). Then, holding the code-reload lock: the readiness
-    baseline, the replay of the running workflows on the head's code and the live code (``_replay_live``), the
-    hand-edit check and, last before the units stop, the host canary lock (``_canary_held``) and the strict idle count;
-    then ``applying`` with the venv plan, the switch window (``_switch``), the checks, and on failure the revert window.
-    A run whose state is past ``landed`` was killed during or after its change: it resumes from its phase (``_resume``)
-    and runs no step before the change.
+    merge commit (``landed``), and exactly that commit is deployed once CI's test check passed on it; one that touches
+    the schema is ``blocked`` before it lands (``_schema_files``). A change to a readiness-hashed host file or to the
+    Claude Code pin that is not installed on the host blocks the run (``_install_blocked``): for GitHub's main right
+    after those first checks; for a reviewed run before its hand-edit check and its land, and again for its merge
+    commit before the CI wait. The slow work, the land and the CI wait, runs without the lock, and so do the build of
+    the head's venv when the change moves the lock files (``_build_venv``), the copy of the web backends' venv when
+    their requirements change (``_copy_web_venv``) and the copy of OpenClaw's dist when its patches change
+    (``_copy_dist``). Then, holding the code-reload lock: the readiness baseline, the replay of the running workflows on
+    the head's code and the live code (``_replay_live``), the hand-edit check and, last before the units stop, the host
+    canary lock (``_canary_held``), the strict idle count and the migration step (``_migrate``); then ``applying`` with
+    the venv plan, the switch window (``_switch``), the checks, and on failure the revert window. A run whose state is
+    past ``landed`` was killed during or after its change: it resumes from its phase (``_resume``).
     """
     task, live = spec["task_id"], host.live
     run = _read_json(state_file(task))
@@ -1625,12 +1949,14 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
     # Before the change the web backends' venv is the one any earlier launch copied: its copy is taken again.
     drop_web_venv_copy(task)
     old = _git(live, "rev-parse", "refs/heads/main").strip()
+    if _still_waits(live, spec, run, old, log):
+        return None
     if spec.get("source") == "github":
         host.fetch_main()
         head = spec["head"]
         if _is_ancestor(live, head, old):
             return {"status": "unchanged", "old": old, "head": head, "restarted": [], "commits": [],
-                    "summary": f"GitHub's main ({head[:12]}) is already live, so nothing changed."}
+                    "summary": f"GitHub's main ({head[:12]}) is already live, so nothing was deployed."}
         if not _is_ancestor(live, old, head):
             return {"status": "blocked", "summary": f"The live main ({old[:12]}) has commits GitHub's main lacks, so nothing "
                     "was deployed; main is unchanged."}
@@ -1645,6 +1971,14 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
         if blocked:
             return blocked
         if run.get("phase") != "landed":
+            # Once approved, the change would be live within minutes: no time for the fresh backup and the rehearsal a
+            # schema change needs before its merge.
+            touched = _schema_files(live, old, spec["head"])
+            if touched:
+                return {"status": "blocked", "summary": "The approved change touches the schema's revisions or the "
+                        f"tools that apply and judge them ({', '.join(touched)}); schema changes ship as a pull "
+                        f"request through the programme's queue ({SCHEMA_RUNBOOK}), so nothing was deployed; main is "
+                        "unchanged."}
             # A try before may have merged the pull request and lost GitHub's answer: that land is found, not repeated.
             landed = host.merged_pull(spec["head"], spec["branch"]) if run.get("attempt", 0) > 0 else None
             if landed:
@@ -1668,6 +2002,8 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
                     f"{head[:12]} is {check}, so nothing was deployed here; main is unchanged. GitHub's main has the "
                     "change; it goes live with GitHub's main once CI passes on a later commit."}
     changed = changes(live, old, head)
+    if _waits_before_lock(live, task, run, head, changed, log):
+        return None
     target = _build_venv(host, task, head, changed, log)
     _copy_web_venv(task, changed, log)
     _copy_dist(task, changed, log)
@@ -1702,21 +2038,48 @@ def _canary_held(host: Host, log: Callable[[str], None]) -> Iterator[Optional[Ex
         yield stack
 
 
+def _reserved(host: Host, log: Callable[[str], None]) -> bool:
+    """Whether the change may still start in this unit's time (``APPLY_RESERVE_SEC``), logged as waiting when not."""
+    if host.elapsed() <= DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC:
+        return True
+    log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
+        "for the change")
+    return False
+
+
+def _back_before_applying(host: Host, task: str, run: Dict[str, Any]) -> None:
+    """Put a run resumed at ``applying``, with the live main still at ``old``, back in its phase before it, like a run
+    that never reached it, unless its venv link no longer points at its recorded previous venv (killed between the
+    switch and the fast-forward): it then stays ``applying`` until its window completes."""
+    if run.get("phase") == "applying" and not _venv_moved(host.live, run):
+        _save(task, run, phase=_before_applying(run))
+
+
 def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
                      log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
-    """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count,
-    ``applying`` (with the venv plan, which the log names too), then the change. A resumed run still at ``old`` that
-    waits here goes back to its phase before ``applying``, like a run that never reached it, unless its venv link no
-    longer points at its recorded previous venv (killed between the switch and the fast-forward): it then stays
-    ``applying`` until its window completes."""
-    reserved = host.elapsed() <= DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC
-    if not reserved:
-        log(f"waiting: less than {APPLY_RESERVE_SEC // 60} min of the unit's {DEPLOY_UNIT_MAX_SEC // 3600} h are left "
-            "for the change")
+    """From the time reserve on: the reserve, the host canary lock (``_canary_held``), the final strict count, the
+    migration step (``_migrate``), the reserve again, since the step can run for long, and the count again for a change
+    that stops units but not ``rmp-api``, since only a window that stops it counts once more (``_switch``), then
+    ``applying`` (with the venv plan, which the log names too) and the change. A resumed run still at ``old`` that
+    waits here, or whose step raises, goes back to its phase before ``applying`` (``_back_before_applying``), so a
+    failed step is an attempt."""
+    reserved = _reserved(host, log)
     with _canary_held(host, log) if reserved else nullcontext() as canary_lock:
         if canary_lock is None or not _idle(host, log):
-            if run.get("phase") == "applying" and not _venv_moved(host.live, run):
-                _save(task, run, phase=_before_applying(run))
+            _back_before_applying(host, task, run)
+            return None
+        try:
+            not_now = _migrate(host, task, run, log)
+        except BaseException:
+            _back_before_applying(host, task, run)
+            raise
+        if not_now:
+            _wait(task, run, f"the migration step: {not_now}", log)
+        units = run["affected"]
+        # Of the windows that stop something, only one that stops rmp-api counts again itself.
+        recount = units and "rmp-api" not in units
+        if not_now or not _reserved(host, log) or (recount and not _idle(host, log)):
+            _back_before_applying(host, task, run)
             return None
         _save(task, run, phase="applying")
         plan = run.get("venv")
@@ -1729,7 +2092,8 @@ def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
 
 def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
     """Continue a run killed during or after its change, from its phase and the live main, with the ``old``,
-    ``head``, units and baseline its state recorded; no step before the change runs again."""
+    ``head``, units and baseline its state recorded. No step before the change runs again but the migration step, when
+    the live main is still at ``old``: one that finds rmp_db at head writes nothing."""
     phase, now = run["phase"], _git(host.live, "rev-parse", "refs/heads/main").strip()
     log(f"resuming from phase {phase}, the live main at {now[:12]}")
     if phase == "applying" and now == run["old"]:
@@ -1809,7 +2173,27 @@ def _change(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], Non
     return {"status": "deployed", **_shipped(host, run), "canary": checked["canary"],
             **({"canary_reason": reason} if reason else {}), "units": units, "new_failing": new_failing,
             "summary": f"Deployed {head[:12]} to main. Restarted {', '.join(restarted) or 'nothing'}; health and "
-            f"readiness passed and {canary}.{tightened}{_replay_note(run)}{installs}"}
+            f"readiness passed and {canary}.{_schema_sentences(task, run)}{tightened}{_replay_note(run)}{installs}"}
+
+
+def _schema_sentences(task: str, run: Dict[str, Any]) -> str:
+    """What a deployed run's summary says of rmp_db: the move its migration steps made, or that they left a database
+    ahead of this tree as it is; and how far it is from the head's fingerprint. "" when none of these holds."""
+    position, said = _position(task, run), ""
+    if position is None:
+        return said
+    move, ahead, seconds = _moved(position), position["state"] == "ahead", [took for _, took in position["applied"]]
+    if move:
+        said = (f" rmp_db moved from {move[0]} to {move[1]} before the switch ({len(seconds)} "
+                f"revision{'' if len(seconds) == 1 else 's'}, {sum(seconds):.1f} s)")
+        said += f"; this tree does not have {move[1]}." if ahead else "."
+    elif ahead:
+        said = f" rmp_db is at {position['to']}, which this tree does not have; no revision ran."
+    drift = [line for line in position["drift"] if not line.endswith(" (allowed)")]
+    if drift:
+        said += (f" rmp_db differs from the head's head.json in {len(drift)} way{'' if len(drift) == 1 else 's'} (the "
+                 "migrate: drift: lines in deploy.log).")
+    return said
 
 
 def _replay_note(run: Dict[str, Any]) -> str:
@@ -1833,7 +2217,7 @@ def _prune_venvs(host: Host, run: Dict[str, Any], log: Callable[[str], None]) ->
 
 
 def _shipped(host: Host, run: Dict[str, Any]) -> Dict[str, Any]:
-    return {"old": run["old"], "head": run["head"], "restarted": run["affected"],
+    return {"old": run["old"], "head": run["head"], "restarted": run["affected"], "schema": run.get("schema"),
             "commits": _subjects(host.live, run["old"], run["head"]), **({"pr": run["pr"]} if run.get("pr") else {})}
 
 
@@ -1884,11 +2268,14 @@ def _rollback(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], N
         github_now = f"on GitHub the revert waits in {published['pr']['url']} (its test check is {published['check']})"
     else:
         github_now = f"the revert is not on GitHub yet ({published['error']})"
+    move = schema_move(task, run)
+    schema = (f" rmp_db stays at {move[1]}, ahead of the reverted code (ordering rule 17); no PR that adds a revision "
+              f"merges until the one that re-lands {move[1]}'s revision files (rule 46)." if move else "")
     shutil.rmtree(_web_venv_failed(task), ignore_errors=True)
     drop_web_venv_copy(task)
     return {"status": "rolled_back", **_shipped(host, run), "revert": revert, "revert_pr": published, "error": failure,
             "summary": f"Deploying {head[:12]} failed its checks ({failure}){reverted}; {health}; {github_now}."
-            f"{_replay_note(run)}"}
+            f"{_replay_note(run)}{schema}"}
 
 
 def _reverted(live: Path, task: str, run: Dict[str, Any]) -> bool:

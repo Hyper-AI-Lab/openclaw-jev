@@ -182,7 +182,7 @@ worker.py         Temporal worker
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): how the system is built, service by service
 - [`docs/CONCEPT_TREE.md`](docs/CONCEPT_TREE.md): what must stay true, and why
-- [`docs/runbooks/`](docs/runbooks/): Jev, invariant alerts, OpenClaw upgrades, backups, go-live, Slack sockets
+- [`docs/runbooks/`](docs/runbooks/): Jev, invariant alerts, OpenClaw upgrades, backups, schema migrations, go-live, Slack sockets
 - [`docs/SYSTEM_AUDIT_PROGRESS.md`](docs/SYSTEM_AUDIT_PROGRESS.md): the September 2026 end-to-end audit and hardening
 - [`docs/DEEP_MEMORY_PROGRESS.md`](docs/DEEP_MEMORY_PROGRESS.md): deep memory and two-phase answering, step by step
 
