@@ -4881,6 +4881,28 @@ def test_a_failed_step_is_an_attempt_and_changes_nothing(repos, monkeypatch, cap
     assert not (deploy.RUNS_DIR / task / "migrate").exists()
 
 
+@pytest.mark.parametrize("code", [2, 3, -9])
+def test_every_exit_but_0_and_75_is_a_failure(repos, code):
+    task, the_spec, head = migrating(repos)
+    host = FakeHost(repos.live, steps=[(code, step_output("pre_alembic", None, error="the gate refused the stamp"))])
+    with pytest.raises(RuntimeError, match=rf"^the migration step failed \(exit {code}\): the gate refused the stamp$"):
+        deploy.self_deploy(the_spec, host, log=lambda m: None)
+    assert not [c for c in host.calls if c[0] == "systemctl"] and git(repos.live, "rev-parse", "main") == repos.old
+
+
+def test_a_byte_of_the_step_that_is_not_utf_8_stops_nothing(repos):
+    task, the_spec, head = migrating(repos)
+
+    class OddStepHost(FakeHost):
+        def migrate(self, tree, python, out):
+            code = super().migrate(tree, python, out)
+            out.write_bytes(b"\xff\n" + out.read_bytes())
+            return code
+
+    result = deploy.self_deploy(the_spec, OddStepHost(repos.live, steps=[A_TO_B]), log=lambda m: None)
+    assert result["status"] == "deployed" and result["schema"]["to"] == "0002_x"
+
+
 @pytest.mark.parametrize("ending", ["the time limit", "SIGTERM"])
 def test_a_killed_step_keeps_its_committed_position(repos, monkeypatch, ending):
     unit, seen = deploy_unit(monkeypatch)
@@ -4934,6 +4956,33 @@ def test_a_silent_death_after_a_commit_keeps_the_move(repos, monkeypatch):
     assert deploy.migrate_out(task).read_text() == ""
     assert unit.main(str(deploy.spec_file(task))) == 1 and result_of(task)["summary"].endswith(
         "main is unchanged. rmp_db moved from 0001_baseline to 0002_x before the failure.")
+
+
+def test_a_dead_launchs_move_is_saved_before_the_step_empties_its_file(repos):
+    task, the_spec, head = migrating(repos)
+    write(deploy.RUNS_DIR / task, {"migrate.out": step_output("behind", "0001_baseline", "0002_x", result=False)})
+    saved = []
+
+    class WatchingHost(FakeHost):
+        def migrate(self, tree, python, out):
+            saved.append(state(task)["schema"])
+            return super().migrate(tree, python, out)
+
+    result = deploy.self_deploy(the_spec, WatchingHost(repos.live, steps=[AT_B]), log=lambda m: None)
+    assert result["status"] == "deployed"
+    assert [(schema["from"], schema["to"]) for schema in saved] == [("0001_baseline", "0002_x")]
+
+
+def test_a_failure_before_the_step_names_a_dead_launchs_move(repos, monkeypatch):
+    unit, seen = deploy_unit(monkeypatch)
+    task, the_spec, head = migrating(repos)
+    write(deploy.RUNS_DIR / task, {"migrate.out": step_output("behind", "0001_baseline", "0002_x", result=False)})
+    # No launch gets as far as a step of its own, which would have read that file into the state.
+    monkeypatch.setattr(deploy, "Host", lambda: BlippingHost(repos.live, baselines=[RuntimeError("no server")]))
+    assert [unit.main(str(deploy.spec_file(task))) for _ in range(3)] == [1, 1, 1]
+    assert result_of(task)["summary"] == (
+        "The deploy failed 3 times before changing the code (last: no server); main is unchanged. rmp_db moved from "
+        "0001_baseline to 0002_x before the failure.")
 
 
 def test_a_resumed_applying_run_runs_the_step_again(repos):
@@ -5247,6 +5296,15 @@ def test_a_head_with_revisions_waits_for_a_usable_backup_before_the_lock(repos, 
     assert goes_on(repos, the_spec)
     only_backup(repos, 28)
     assert goes_on(repos, the_spec)
+
+
+def test_the_check_before_the_lock_reads_no_checksums(repos, monkeypatch):
+    # A run that waits is launched about once a minute; the checksums would read the whole backup each time.
+    task, the_spec, head = migrating(repos, revision_files("0002_x"))
+    asked, problems = [], backup_manifest.problems
+    monkeypatch.setattr(backup_manifest, "problems",
+                        lambda *args, **kwargs: asked.append(kwargs) or problems(*args, **kwargs))
+    assert goes_on(repos, the_spec) and asked == [{"hashes": False}]
 
 
 @pytest.mark.parametrize("age_h", [7, 31])
