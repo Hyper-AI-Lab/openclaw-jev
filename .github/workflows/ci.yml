@@ -18,7 +18,7 @@ jobs:
         ports:
           - 15432:5432                       # published on the runner VM; not 5432: the guard refuses loopback 5432
         options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
       qdrant:
         image: qdrant/qdrant:v1.17.0@sha256:f1c7272cdac52b38c1a0e89313922d940ba50afd90d593a1605dbbc214e66ffb
         env:
