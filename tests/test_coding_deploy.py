@@ -5485,6 +5485,31 @@ def test_a_waiting_run_whose_head_the_live_repo_lacks_fetches_it(repos):
     assert state(deploy.MAIN)["waiting"] == backup_reason(f"the newest under {repos.backups} is {name}, 31.0 h old")
 
 
+def test_aborting_a_waiting_reviewed_run_lets_the_revert_of_its_revision_start(repos, monkeypatch, systemd_run):
+    # The runbook's way out when no good backup can be made: the launcher starts reviewed runs before GitHub's main.
+    unit, seen = deploy_unit(monkeypatch)
+    approved = repos.change({"app/coding/x.py": "X = 1\n"})
+    merge, host = squashed_with_a_revision(repos, approved)
+    monkeypatch.setattr(deploy, "Host", lambda: host)
+    deploy.queue(reviewed(repos, head=approved))
+    only_backup(repos, 31)
+
+    def launch():
+        started = deploy.next_deploy(host)
+        assert unit.main(str(deploy.spec_file(started.removeprefix("aura-deploy-")))) == 0
+        return started
+
+    assert launch() == "aura-deploy-t1" and (state()["phase"], bool(state()["waiting"])) == ("landed", True)
+    github = repos.tmp / "github"
+    write(github, {}, deletes=list(revision_files("0002_x")))
+    revert = commit(github, "Revert the programme's pull request")
+    git(github, "push", "-q", "origin", "HEAD:refs/heads/main")
+    deploy.queue(main_spec(revert))
+    assert [launch(), launch()] == ["aura-deploy-t1"] * 2 and state()["waiting"]
+    assert deploy.abort_run("t1").startswith("Aborted the deploy of t1 in phase landed")
+    assert launch() == "aura-deploy-main" and git(repos.live, "rev-parse", "main") == revert
+
+
 def test_the_pre_lock_margin_covers_the_time_to_the_step():
     # The latest a step can start after its unit did, which is after the check: past the reserve no change starts.
     latest_h = (deploy.DEPLOY_UNIT_MAX_SEC - deploy.APPLY_RESERVE_SEC + deploy.CANARY_LOCK_WAIT_SEC) / 3600

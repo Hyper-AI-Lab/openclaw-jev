@@ -879,7 +879,7 @@ def end_dead_runs(host: "Host") -> List[Tuple[str, Dict[str, Any], Dict[str, Any
 
 def abort_run(task_id: str) -> str:
     """Abort a deploy run by hand, as root:
-    ``/root/.openclaw/rmp/venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'``.
+    ``cd /root/.openclaw/rmp && venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'``.
 
     Under the launch lock, taken blocking so it waits out a launch, it stops the run's unit, then reads its phase. A
     run still ``queued`` or ``landed`` has changed nothing but rmp_db, if a migration step of it ran: it ends

@@ -1498,6 +1498,7 @@ def test_the_runbook_names_the_wrappers_commands(tmp_path, monkeypatch, capsys):
     assert {(run["command"], run["allow_empty"], run["after_restore"]) for run in ran} == {
         ("upgrade", False, False), ("upgrade", True, False), ("upgrade", False, True)}
     assert not any(run["skip_backup_check"] for run in ran)
+    assert set(re.findall(r"\bdeploy\.(\w+)\(", runbook)) == {"abort_run"} <= set(dir(deploy))
     # The offline check from the checkout, on what the probe prints of a database at head with production's extension.
     live = json.loads((MIGRATIONS / "head.json").read_text(encoding="utf-8"))
     live["extensions"].append({"name": "vector", "version": "0.6.0"})

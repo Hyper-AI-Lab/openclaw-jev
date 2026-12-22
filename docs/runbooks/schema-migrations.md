@@ -55,10 +55,10 @@ A head that adds or edits revision files which the run's own steps have not appl
 
 A head that only deletes revision files, such as a revert, waits for none of these: its step has nothing to write.
 
-While Aura is idle, the launcher starts a waiting run again about once a minute, and each launch checks again. A wait counts no attempt. Its reason is the `waiting:` line in `deploy.log`, and `waiting` in the run's state:
+While Aura is idle, the launcher starts a waiting run again about once a minute, and each launch checks again. A wait counts no attempt. Its reason is the `waiting:` line in `deploy.log`, and `waiting` in the run's state. This names every run that waits (`No such file` means that no run is queued):
 
 ```bash
-jq -r .waiting /srv/aura-code/runs/main/deploy-state.json
+jq -r 'select(.waiting) | "\(input_filename): \(.waiting)"' /srv/aura-code/runs/*/deploy-state.json
 ```
 
 A run that is still queued after 2 hours ends `postponed` the next time Aura is busy, and its note ends with what it was waiting for; the watcher then queues GitHub's `main` again. After 3 hours the `main_deployed` check fails too. It names no cause: look at `waiting`.
@@ -72,7 +72,11 @@ jq -c .failures "${NEWEST}manifest.json"                              # []
 venv/bin/python -m app.production.backup_manifest verify "$NEWEST"    # prints nothing and exits 0
 ```
 
-**When no backup without problems can be made,** the wait has no end of its own: a failure of any component counts, not only `rmp_db`'s. Either repair the component that fails ([backup-restore.md](backup-restore.md)) and take a fresh verified backup, or revert the PR whose revision waits; the revert waits for nothing.
+**When no backup without problems can be made,** the wait has no end of its own: a failure of any component counts, not only `rmp_db`'s. Either repair the component that fails ([backup-restore.md](backup-restore.md)) and take a fresh verified backup, or revert the PR whose revision waits. The revert itself waits for nothing, but the launcher starts a reviewed job's run before GitHub's `main`, and that run waits too when its merge carries the revision. So when the command above also names a coding task, abort its run; its change is on GitHub's `main` already and goes live with the revert:
+
+```bash
+cd /root/.openclaw/rmp && venv/bin/python -c 'from app.coding import deploy; print(deploy.abort_run("<task>"))'
+```
 
 **A revision that is applied already can be waited for again,** because a new run does not know what an earlier run applied. That happens to a head that is queued again after `postponed`, and to the PR that re-lands the files of a rolled-back revision PR. Both meet the window and both backup waits; the window's end, or a fresh verified backup, ends them.
 
