@@ -43,14 +43,15 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, time as clock_time, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 from app.coding import deploy_checks, github, venvs, verify, workspace
 from app.coding.units import CLAUDE_BIN, CODE_ROOT, CODER_USER, JOBS_DIR, MANAGED_SETTINGS, RUNS_DIR
 from app.config import OPENCLAW_HOME, _read_settings_file
-from app.production import coding_readiness
+from app.db import revision_kind
+from app.production import backup_manifest, coding_readiness
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,22 @@ MIGRATE_NOT_NOW = 75
 MIGRATE_STATE = re.compile(r"^migrate: state (\S+) (\S+)(?: \(under the lock\))?\n", re.MULTILINE)
 MIGRATE_COMMITTED = re.compile(r"^migrate: committed (\S+) \((?:stamp|(\d+(?:\.\d+)?) s)\)$", re.MULTILINE)
 MIGRATE_RESULT = "migrate-result: "
+# A head that adds or edits a file here has a revision for the step to write, unless this run's steps wrote it already.
+REVISIONS = "app/db/migrations/versions/"
+# When the nightly backup runs; the step writes nothing meanwhile.
+BACKUP_WINDOW_UTC = (clock_time(3, 0), clock_time(3, 45))
+# How old the newest backup may be before the lock for a head with revisions to write, and for one with a data revision
+# among them (``_write_wait``): two hours inside the 30 h and 6 h the step itself asks for. Between this check and the
+# step lie the venv build, the copies of the web backends' venv and of OpenClaw's dist, the wait for the code-reload
+# lock, the readiness baseline, the replays and the wait for the canary lock: the step starts at most
+# DEPLOY_UNIT_MAX_SEC - APPLY_RESERVE_SEC + CANARY_LOCK_WAIT_SEC (97 min) after its unit did.
+BACKUP_PRECHECK_MAX_AGE_H = 28
+DATA_PRECHECK_MAX_AGE_H = 4
+# The revisions and the tools that apply and judge them, which no approved change of Aura's may touch
+# (``_schema_files``), and the runbook that says how a schema change ships and how a wait for a backup ends.
+SCHEMA_SOURCES = ("app/db/migrations", "app/db/migrate.py", "app/db/revision_kind.py", "app/db/fingerprint.py",
+                  "app/db/fingerprint.sql")
+SCHEMA_RUNBOOK = "docs/runbooks/schema-migrations.md"
 # (path or directory prefix, services restarted when it changes); docs, tests and ops restart nothing.
 SERVICE_PATHS = (
     ("app/", ("rmp-api", "rmp-worker")),
@@ -1423,6 +1440,93 @@ def _wait(task: str, run: Dict[str, Any], reason: str, log: Callable[[str], None
     _save(task, run, waiting=reason)
 
 
+def _utcnow() -> datetime:
+    """The clock of the check before the lock, for the backup window and the backups' ages alike."""
+    return datetime.now(timezone.utc)
+
+
+def _revision_files(changed: List[Tuple[str, str]], task: str, run: Dict[str, Any]) -> List[str]:
+    """The revision files the range adds or edits, all present at its head, less those of the revisions this run's
+    steps have committed (a file's stem is its revision's id). One the range deletes is not among them: the step leaves
+    a database ahead of its head as it is, so the revert of a revision waits for nothing."""
+    applied = {revision for revision, _ in (_position(task, run) or {"applied": []})["applied"]}
+    return [path for status, path in changed
+            if status in ("A", "M") and path.startswith(REVISIONS) and Path(path).stem not in applied]
+
+
+def _newest_backup(now: datetime) -> Tuple[Optional[float], str]:
+    """The age in hours of the newest backup when it is usable, one without problems (its files' sizes checked, not
+    their checksums); None when it is not or there is none. With it, the words a wait's reason says of it."""
+    root = backup_manifest.default_root()
+    try:
+        newest = backup_manifest.newest(root, now=now)
+        if newest is None:
+            return None, f"there is none under {root}"
+        age_h = (now - backup_manifest.stamped(newest.name)).total_seconds() / 3600
+        problems = backup_manifest.problems(newest, hashes=False)
+    except OSError as exc:
+        return None, f"{root} does not read ({exc.strerror or type(exc).__name__})"
+    except ValueError:
+        return None, f"the newest under {root} is {newest.name}, whose stamp is no time"
+    found = f"the newest under {root} is {newest.name}, {age_h:.1f} h old"
+    return (None, f"{found}, with problems: {'; '.join(problems)}") if problems else (age_h, found)
+
+
+def _write_wait(live: Path, head: str, files: List[str]) -> Optional[str]:
+    """Why the step may not write the revisions of ``files`` now, or None: the backup window, a newest backup that is
+    not usable or is too old, or one too old for the data revision among them, whose kind the wrapper's own reader gives
+    (a file without a kind is left to the wrapper, which refuses it)."""
+    now, (start, end) = _utcnow(), BACKUP_WINDOW_UTC
+    if start <= now.time() < end:
+        return f"the head adds or edits revision files and the backup runs {start:%H:%M}-{end:%H:%M} UTC"
+    age_h, found = _newest_backup(now)
+    if age_h is None or age_h > BACKUP_PRECHECK_MAX_AGE_H:
+        return (f"the head adds or edits revision files, which need a backup newer than {BACKUP_PRECHECK_MAX_AGE_H} h "
+                f"without problems before the lock (the step needs 30 h); {found}; a fresh verified backup "
+                f"({SCHEMA_RUNBOOK}) or the next nightly one without problems ends the wait")
+    if age_h > DATA_PRECHECK_MAX_AGE_H:
+        for path in files:
+            if revision_kind.kind_of(_git(live, "show", f"{head}:{path}")) == "data":
+                return (f"the head adds or edits the data revision {path}, which needs a backup newer than "
+                        f"{DATA_PRECHECK_MAX_AGE_H} h before the lock (the step needs 6 h); {found}; a fresh verified "
+                        f"backup ({SCHEMA_RUNBOOK}) or the nightly one ends the wait")
+    return None
+
+
+def _waits_before_lock(live: Path, task: str, run: Dict[str, Any], head: str, changed: List[Tuple[str, str]],
+                       log: Callable[[str], None]) -> bool:
+    """Whether the run waits because its head has revisions the step may not write now (``_write_wait``): asked before
+    it builds, copies or locks anything, so a wait of hours keeps no canary and no restore from running. Met in the
+    step instead, an old or incomplete backup would end the run ``failed`` after three launches. The check reads the
+    files, the run and the backups, not the database, so a run whose own steps did not apply a revision may wait for
+    one that is applied."""
+    files = _revision_files(changed, task, run)
+    reason = _write_wait(live, head, files) if files else None
+    if reason:
+        _wait(task, run, reason, log)
+    elif run.get("waiting"):
+        _save(task, run, waiting=None)
+    return bool(reason)
+
+
+def _still_waits(live: Path, spec: Dict[str, Any], run: Dict[str, Any], old: str, log: Callable[[str], None]) -> bool:
+    """Whether a run that was waiting (``waiting``) must wait before the lock again, by the live repository alone. It
+    is asked before any call to GitHub, whose errors would use up the attempts of a run that only waits. A reviewed run
+    whose live main moved, and a head that is live already, is not in the live repository or does not continue its
+    main, go on instead, to end as they do in any other launch."""
+    head = spec["head"] if spec.get("source") == "github" else run.get("merge") if old == spec["old"] else None
+    if not (run.get("waiting") and head and head != old and _is_ancestor(live, old, head)):
+        return False
+    return _waits_before_lock(live, spec["task_id"], run, head, changes(live, old, head), log)
+
+
+def _schema_files(live: Path, old: str, head: str) -> List[str]:
+    """The files of ``SCHEMA_SOURCES`` the range adds, edits or deletes, or whose type it changes; NUL-separated, so
+    that a name git would quote is among them."""
+    names = _git_bytes(live, "diff", "--name-only", "-z", "--no-renames", old, head, "--", *SCHEMA_SOURCES)
+    return [name for name in names.decode(errors="replace").split("\0") if name]
+
+
 def _step_error(printed: str) -> str:
     """Why a step's wrapper stopped: its result's error, else the last line it printed."""
     lines = [line.strip() for line in printed.splitlines() if line.strip() and not line.startswith(MIGRATE_RESULT)]
@@ -1777,26 +1881,27 @@ def _main_at(live: Path, commit: str) -> bool:
 
 
 def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] = print) -> Optional[Dict[str, Any]]:
-    """The deploy unit's work. Returns the result to record, or None while the run waits: the code-reload lock stayed
-    held, less than ``APPLY_RESERVE_SEC`` of the unit's time is left, another canary kept the host canary lock for
-    ``CANARY_LOCK_WAIT_SEC`` (before a first window or a resumed one), or a user task was active (or the idle count
-    failed) at the final check; the run then keeps its state, and the launcher's next pass tries again.
+    """The deploy unit's work. Returns the result to record, or None while the run waits: its head has revisions that
+    may not be written now (``_waits_before_lock``), the code-reload lock stayed held, less than ``APPLY_RESERVE_SEC``
+    of the unit's time is left, another canary kept the host canary lock for ``CANARY_LOCK_WAIT_SEC`` (before a first
+    window or a resumed one), a user task was active (or the idle count failed) at the final check, or the migration
+    step may not write now (``_migrate``); the run then keeps its state, and the launcher's next pass tries again.
 
     ``source`` "github" deploys the spec's ``head``, a commit of GitHub's main that CI passed: one the live main already
     contains is ``unchanged``, and a live main with commits GitHub's main lacks is ``blocked``. Otherwise the spec's
     approved ``head``, over a live main still at its ``old``, lands through a pull request, the run's state records the
-    merge commit (``landed``), and exactly that commit is deployed once CI's test check passed on it. A change to a
-    readiness-hashed host file or to the Claude Code pin that is not installed on the host blocks the run
-    (``_install_blocked``): for GitHub's main right after those first checks; for a reviewed run before its hand-edit
-    check and its land, and again for its merge commit before the CI wait. The slow work, the land and the CI wait,
-    runs without the lock, and so do the build of the head's venv when the change moves the lock files
-    (``_build_venv``), the copy of the web backends' venv when their requirements change (``_copy_web_venv``) and the
-    copy of OpenClaw's dist when its patches change (``_copy_dist``). Then, holding the code-reload lock: the readiness
-    baseline, the replay of the running workflows on the head's code and the live code (``_replay_live``), the
-    hand-edit check and, last before the units stop, the host canary lock (``_canary_held``) and the strict idle count;
-    then ``applying`` with the venv plan, the switch window (``_switch``), the checks, and on failure the revert window.
-    A run whose state is past ``landed`` was killed during or after its change: it resumes from its phase (``_resume``)
-    and runs no step before the change.
+    merge commit (``landed``), and exactly that commit is deployed once CI's test check passed on it; one that touches
+    the schema is ``blocked`` before it lands (``_schema_files``). A change to a readiness-hashed host file or to the
+    Claude Code pin that is not installed on the host blocks the run (``_install_blocked``): for GitHub's main right
+    after those first checks; for a reviewed run before its hand-edit check and its land, and again for its merge
+    commit before the CI wait. The slow work, the land and the CI wait, runs without the lock, and so do the build of
+    the head's venv when the change moves the lock files (``_build_venv``), the copy of the web backends' venv when
+    their requirements change (``_copy_web_venv``) and the copy of OpenClaw's dist when its patches change
+    (``_copy_dist``). Then, holding the code-reload lock: the readiness baseline, the replay of the running workflows on
+    the head's code and the live code (``_replay_live``), the hand-edit check and, last before the units stop, the host
+    canary lock (``_canary_held``), the strict idle count and the migration step (``_migrate``); then ``applying`` with
+    the venv plan, the switch window (``_switch``), the checks, and on failure the revert window. A run whose state is
+    past ``landed`` was killed during or after its change: it resumes from its phase (``_resume``).
     """
     task, live = spec["task_id"], host.live
     run = _read_json(state_file(task))
@@ -1811,6 +1916,8 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
     # Before the change the web backends' venv is the one any earlier launch copied: its copy is taken again.
     drop_web_venv_copy(task)
     old = _git(live, "rev-parse", "refs/heads/main").strip()
+    if _still_waits(live, spec, run, old, log):
+        return None
     if spec.get("source") == "github":
         host.fetch_main()
         head = spec["head"]
@@ -1831,6 +1938,14 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
         if blocked:
             return blocked
         if run.get("phase") != "landed":
+            # Once approved, the change would be live within minutes: no time for the fresh backup and the rehearsal a
+            # schema change needs before its merge.
+            touched = _schema_files(live, old, spec["head"])
+            if touched:
+                return {"status": "blocked", "summary": "The approved change touches the schema's revisions or the "
+                        f"tools that apply and judge them ({', '.join(touched)}); schema changes ship as a pull "
+                        f"request through the programme's queue ({SCHEMA_RUNBOOK}), so nothing was deployed; main is "
+                        "unchanged."}
             # A try before may have merged the pull request and lost GitHub's answer: that land is found, not repeated.
             landed = host.merged_pull(spec["head"], spec["branch"]) if run.get("attempt", 0) > 0 else None
             if landed:
@@ -1854,6 +1969,8 @@ def self_deploy(spec: Dict[str, Any], host: Host, *, log: Callable[[str], None] 
                     f"{head[:12]} is {check}, so nothing was deployed here; main is unchanged. GitHub's main has the "
                     "change; it goes live with GitHub's main once CI passes on a later commit."}
     changed = changes(live, old, head)
+    if _waits_before_lock(live, task, run, head, changed, log):
+        return None
     target = _build_venv(host, task, head, changed, log)
     _copy_web_venv(task, changed, log)
     _copy_dist(task, changed, log)
@@ -1937,7 +2054,8 @@ def _apply_when_idle(host: Host, task: str, run: Dict[str, Any],
 
 def _resume(host: Host, task: str, run: Dict[str, Any], log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
     """Continue a run killed during or after its change, from its phase and the live main, with the ``old``,
-    ``head``, units and baseline its state recorded; no step before the change runs again."""
+    ``head``, units and baseline its state recorded. No step before the change runs again but the migration step, when
+    the live main is still at ``old``: one that finds rmp_db at head writes nothing."""
     phase, now = run["phase"], _git(host.live, "rev-parse", "refs/heads/main").strip()
     log(f"resuming from phase {phase}, the live main at {now[:12]}")
     if phase == "applying" and now == run["old"]:
