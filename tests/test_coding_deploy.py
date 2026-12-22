@@ -5332,10 +5332,12 @@ def test_a_reviewed_change_whose_file_becomes_a_link_or_that_touches_two_files_i
 
 
 def squashed_with_a_revision(repos, head):
-    """The approved change ``head`` squashed onto a GitHub main that holds a revision the live main lacks: the merge
-    commit, in the live repo, and a host whose land makes it."""
+    """The approved change ``head`` squashed onto a GitHub main that holds a revision the live main lacks, and a
+    commit before it: the merge commit, in the live repo, and a host whose land makes it."""
     github = repos.tmp / "github"
     git(repos.tmp, "clone", "-q", "-b", "main", str(repos.origin), str(github))
+    write(github, {"docs/other.md": "another pull request\n"})
+    commit(github, "Another pull request")
     write(github, {**WRAPPER, **revision_files("0002_x")})
     commit(github, "The programme's pull request")
     git(github, "push", "-q", "origin", "HEAD:refs/heads/main")
@@ -5420,11 +5422,20 @@ def test_a_waiting_run_whose_live_main_moved_ends_at_its_next_launch(repos):
     assert deploy.self_deploy(main_spec(merge), host, log=lambda m: None) is None
     assert state()["waiting"].startswith("the head adds or edits")
     assert state(deploy.MAIN)["waiting"] == state()["waiting"]
-    # A manual ship made the head live meanwhile: neither run waits on for a backup it does not need.
+
+    def reviewed_run_fails():
+        result = deploy.self_deploy(the_spec, host, log=lambda m: None)
+        assert result["status"] == "failed" and result["summary"].startswith("main moved while the deploy waited")
+
+    # The live main went part of the way to the merge, which still brings the revision: the reviewed run ends all the
+    # same, and GitHub's main waits on.
+    git(repos.live, "merge", "-q", "--ff-only", f"{merge}~2")
+    reviewed_run_fails()
+    assert deploy.self_deploy(main_spec(merge), host, log=lambda m: None) is None
+    # A manual ship made the head live: neither run waits on for a backup it does not need.
     git(repos.live, "merge", "-q", "--ff-only", merge)
     assert deploy.self_deploy(main_spec(merge), host, log=lambda m: None)["status"] == "unchanged"
-    result = deploy.self_deploy(the_spec, host, log=lambda m: None)
-    assert result["status"] == "failed" and result["summary"].startswith("main moved while the deploy waited")
+    reviewed_run_fails()
     # A live main beyond GitHub's is blocked, not waited on.
     git(repos.live, "reset", "-q", "--hard", repos.old)
     write(repos.live, {"docs/d.md": "a commit GitHub's main lacks\n"})
