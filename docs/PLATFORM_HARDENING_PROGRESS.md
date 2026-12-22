@@ -5707,3 +5707,136 @@ Its full default run on `ad5375a`: 2317 passed, 1 skipped, node 58/58, leftover 
 - Two commits are added on `95c3260`: `docs/VISION_CONFORMANCE.md` takes the programme's copy (ledger `PRG-docs-conformance-strikes`: rows R-04, R-20, R-22, R-103, R-115, R-116, R-122, R-123, R-128 and R-132 struck, a note on R-125), and `docs/PLATFORM_HARDENING_PROGRESS.md` mirrors this log through this entry.
 - Then come a frozen snapshot of that head, the five layouts, the PR, CI, the gate, the squash merge and the deploy watch. This is WP-09 batch 7's first real deploy canary.
 - The copy keeps both conditions of `tests/test_qdrant_service_scripts.py`, the test that reads it: no `docker-compose.qdrant.yml`, and an unchanged R-148 row.
+
+## 2026-12-11 13:39 UTC · WP-26 batch 2 merged and deployed (PR #58, `8193e90`); host step met; WP-09 batch 7's first real deploy canary passed; ledger closures
+**The programme's verify** of the final PR head `3a73000` (frozen snapshot `/root/.cache/wp26-b2-src-3a73000`, 11:49-13:18Z, logs `wp26-b2/ship-3a73000/v-*.log`). Five layouts: default, coding-job, direct and live on the lock venv, then default on production's venv. Each gave:
+- 2317 passed and 1 skipped (the opt-in Qdrant test);
+- node 58/58;
+- leftover count 0;
+- a clean placeholder grep;
+- no new files hidden by `.gitignore`;
+- `verify: exit 0`.
+
+**The PR:** [#58](https://github.com/Hyper-AI-Lab/openclaw-jev/pull/58), opened after the verify with body `ship-3a73000/pr-body.md`.
+- CI `test` passed in 7m22s.
+- The one-shot gate (`ship-3a73000/gate.sh`) passed: CLEAN, the PR head equal to the local `3a73000`, the latest test run `completed success`, `main` still `892afd6`, and #58 the only open PR.
+- It was squash-merged at 13:27Z as `8193e90`.
+
+**The deploy** (`/srv/aura-code/runs/main`): queued at 13:36:24Z, `deployed` at 13:37:24Z.
+- It held `/run/rmp-code-reload.lock`.
+- Both live-history replay lines read "replayed 0, failed 0, not registered 0".
+- It held `/run/rmp-canary.lock` (WP-09 batch 7).
+- It restarted only rmp-api and rmp-worker. There was no unit, venv or host-file change, `new_failing` was empty, and health, readiness and the canary passed.
+
+**Host step (WP26-09), read-only:**
+- rmp-api started at 13:36:45Z and logged "Application startup complete" at 13:36:48.6Z, 0.36 s after "Waiting for application startup".
+- rmp-api and rmp-worker each have 0 lines matching error, exception, traceback, nondeterminism or sandbox since the deploy.
+- `/health` returns 200, and rmp-api, rmp-worker, temporal, openclaw-gateway and rmp-qdrant are active.
+- `alembic_version` reads `0001_baseline`, with 0 invalid indexes.
+- (My first journal query passed a local time; the journal's `--since` reads local time, CET. I redid it with UTC.)
+
+**WP-09 batch 7's first real deploy canary:** the deploy's canary task `canary:deploy:20261211T1336` (`tasks.idempotency_key`) was created at 13:36:59Z and completed. Batch 7's last open check is met.
+
+**Ledger** (backup `/root/.cache/ledger.json.bak-wp26b2`):
+- `WP26-b1-watcher-connect-flake` closed.
+- `PRG-docs-conformance-strikes` closed. Its note adds that later strikes reach the repo copy at the next programme PR that changes docs.
+- `debt-scalability-14` note: the API's start runs no DDL, the hand-run DDL script is gone, and a restore brings rmp_db to the checkout's schema (WP-26 spec §7, after batch 2).
+- `R-144` progress note added.
+- `wp_states`: WP-26 now reads batch 2 deployed, host step met, batch 3 next. WP-09 records batch 7's code as exercised by #58's deploy.
+
+**Conformance** (programme copy, backup `/root/.cache/VISION_CONFORMANCE.md.bak-wp26b2`): R-144's clause "migrations are 52 IF NOT EXISTS statements run at every API start with no lock_timeout and no version table" is struck, with a note naming WP-26 batches 1-2 (PR #56 and #58). The repo copy gets the strike at the next docs change.
+
+**Next:**
+- The WP-15/WP-20 spec run (`wf_a85957ba-301`) resumes at the 14:50Z window with its unchanged args. Its cache holds WP-15's reconcile and coverage critic. The rest reruns: WP-15's safety and technical critics, then revisions and rounds; WP-20's research, spec and critique.
+- The specs cite `892afd6`. Batch 2 changed none of WP-15's or WP-20's files.
+- WP-26 batch 3 (CI's Postgres and Qdrant services, a `ci.yml` change, Tier 1) follows when the weekly budget allows. The weekly window was 45% used at 11:23Z and resets 2026-12-17 21:00Z.
+
+## 2026-12-11 14:53 UTC · WP-15/WP-20 spec run resumed (`wf_a85957ba-301`) in the fresh window
+
+The 5-hour window reset at 14:50Z: it was 1% used at 14:51Z, and the weekly window was at 49%.
+
+**How it was resumed:**
+- The script copy is `workflows/scripts/wp-spec-pair-2-resume-1211.js`.
+- The args file `/root/.cache/wp-spec-pair-2-args.json` (sha256 `36b736c5…800f`, unchanged since 2026-12-09 07:36) is embedded byte for byte as `const A`, and the script's four `args.` references now read `A.`. That is the copy's only difference from the original, checked with `diff`.
+- The embedded value deep-equals the file. This keeps every agent prompt identical, which keeps the cached calls valid without retyping 15.7 KB of JSON.
+
+**Journal check at 14:52Z:**
+- WP-15's reconcile (`af190cd6…`, 20 items, 4 batches) and its round-1 coverage critic (`aa0e386f…`, revise) replayed from cache.
+- The WP-15 round-1 safety critic started live (`ac6f6e80…`).
+- WP-20's research brief started live (`a088e2aa…`). An earlier run's attempt left `research/untrusted-content-and-telemetry.md` (72,880 bytes, 2026-12-10 13:51Z) without returning its result.
+- The technical critic is queued behind them, since the cap is 2 agents on this host.
+
+**Next:** when the run returns, I relay its open questions to Kirill. The known ones are WP-15's token route and WP-20's B4-deep-memory-R15 ruling. WP-26 batch 3 waits until the weekly budget after this run is known.
+
+## 2026-12-11 15:41 UTC · Spec run stopped at 96% of the 5-hour window so its two running agents stay resumable; WP-20 research and the WP-15 safety critic are done
+
+**Usage:** this run took the 5-hour window from 1% to 96% in 47 minutes (14:52-15:39Z), and the weekly window from 49% to 65%. That is about 16-17% of the weekly limit per 5-hour window, at 2 agents in parallel.
+
+**Why I stopped it** (`TaskStop`, 15:39:50Z):
+- On 2026-12-10, two agents ended with `"error":"rate_limit"` when that window ran out: the WP-15 safety and technical critics, `a62f7649…` and `a809f94a…`. Today's resume replaced both with fresh agents, so their work was lost.
+- The one agent still running when that run stopped (`a088e2aa…`, WP-20 research) was continued under its own id.
+- So I stopped the run before the limit, while both running agents were still mid-work (neither transcript ends in an error):
+  - WP-15 technical critic round 1, `a07feca4…`, about 2.3 MB;
+  - WP-20 spec writer, `a99cf603…`, about 2.35 MB. `specs/WP-20.md` is not written yet.
+
+**Returned and cached in this run:**
+- **WP-20 research** (`a088e2aa…`): `research/untrusted-content-and-telemetry.md`, re-checked on 2026-12-11. Points for the spec and for Kirill:
+  - ScrapeGraphAI 2.1.6 ignores its documented env-var opt-out, so the spec must use `disable_telemetry()` or the config file.
+  - browser-use 0.13.7 treats an empty `ANONYMIZED_TELEMETRY` as on, and its payload carries the task text and the result.
+  - Today the off switches are set nowhere (names only; the env files were not read).
+  - The decisions it lists for Kirill: a DNS-sinkhole egress block for the PostHog and ScrapeGraph telemetry hosts, and whether Qdrant and Phoenix telemetry are in WP-20's scope.
+- **WP-15 safety critic round 1** (`ac6f6e80…`): revise, with 3 major and 9 minor gaps. The majors:
+  1. Batch 2's loopback rules are never exercised by a real coding-job test suite before Kirill's next job.
+  2. Step 5's K-4 restore (`nft -f` of the saved listing) is never rehearsed against real nft and has no fallback.
+  3. Batch 1's live proof (collect and seed as aura-coder) has no failure branch.
+
+  They go to the round-1 revision with the technical critic's gaps.
+
+**A deviation by the research agent, checked:**
+- The agent ran `git status --porcelain` in the live checkout `/root/.openclaw/rmp` at about 15:00Z. That rewrote `.git/index` (stat cache only, 15:00:19Z) and is outside the read-only probe list in its prompt.
+- I re-checked without writing (`git --no-optional-locks status`). HEAD is `8193e90`, there are 0 porcelain lines, `.git/index` is `root:root 644`, and there is no `index.lock`. No tracked content or staged tree changed.
+- Future agent prompts will say that git is never run in the live checkout: use `/root/work/spec-ro`, or `--no-optional-locks`.
+
+**Leftover:** the agent's scratch in `/tmp/wp20-utc-research/` (15 MB of downloaded wheels and extracted trees, data only) stays until the WP-20 spec writer finishes, because it may refer to those trees. I delete it after the run.
+
+**Next:**
+- The 5-hour window resets at 19:50Z.
+- At about 19:51Z I resume with the same script copy (`wp-spec-pair-2-resume-1211.js`, `resumeFromRunId: wf_a85957ba-301`).
+- At this rate one more window brings the weekly to about 81%. My stated line is to start no new heavy work past about 85% weekly unless Kirill says otherwise. So the run may stop again partway (WP-20's critique) until the weekly reset on 2026-12-17 at 21:00Z. Kirill is told.
+
+## 2026-12-11 19:53 UTC · Spec run resumed in the 19:50Z window; correction: stopping early did not preserve the running agents' work
+
+**Resume:** at 19:51:14Z, with the same script copy, sha256 `3521640d…0fc5`. The 5-hour window was at 0% and the weekly at 65%.
+
+The cache replayed these calls:
+- WP-15's reconcile;
+- WP-15's round-1 coverage and safety critics;
+- WP-20's research.
+
+Two calls started live as fresh agents with new transcripts beginning at 19:51:14Z:
+- WP-15's round-1 technical critic, `a3d7ce64…`;
+- the WP-20 spec writer, `a752f6b2…`.
+
+**Correction to the 15:41 entry:** stopping the run at 96% did not keep the two running agents' work. Their transcripts (`a07feca4…` and `a99cf603…`) were not continued.
+
+The 2026-12-10 research agent that I took for "continued under its own id" (`a088e2aa…`) also began a fresh transcript, at 14:52:13Z today. Only its id was reused. It came back quickly because the earlier attempt's brief was already on disk, and it re-checked that file.
+
+What a run keeps:
+- results the journal has cached;
+- files agents have written.
+
+An agent's in-flight reasoning is lost on any stop, and the early stop also left 4% of that window unused. The rule from here: let a run use its window to the end, and plan around what agents leave on disk.
+
+**Lost work from the 15:39Z stop:**
+- the technical critic, after 33 minutes of work;
+- the WP-20 spec writer, after 22 minutes, with no file written.
+
+**Budget re-estimate:** a 5-hour window holds about 95-100 agent-minutes at this effort.
+
+What remains, at about 3 lenses × 3 rounds × 2 specs plus 4 revisions and the WP-20 spec:
+- WP-15: about 300 agent-minutes;
+- WP-20: about 440 agent-minutes.
+
+That is roughly 7 windows, about 110% of a week's budget. If the critics approve early, it is still about 4-5 windows.
+
+This window brings the weekly to about 81%. Under the 85% line, the run then waits for the weekly reset on 2026-12-17 at 21:00Z unless Kirill decides otherwise. I put the options to him: the default; making the re-check rounds review only the revision's changes plus the previous gaps; running the critics at a lower effort; or lifting the line.
