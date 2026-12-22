@@ -30,10 +30,13 @@ def test_the_services_are_pinned_by_digest_and_waited_for(job):
         assert PINNED.fullmatch(service["image"]), service["image"]
         # Without a health check the runner starts the steps before the service answers.
         assert "--health-cmd" in service["options"]
+    # Over TCP: the image's temporary server at initialisation answers on the Unix socket only.
+    assert "pg_isready -h 127.0.0.1 " in job["services"]["postgres"]["options"]
 
 
 def test_ci_runs_productions_qdrant(job):
-    """A Qdrant upgrade re-pins ci.yml too; after WP-16's token swap only Kirill can push that half (rule 25)."""
+    """A Qdrant upgrade re-pins ci.yml too, tag and digest (docker pulls by the digest); after WP-16's token swap only
+    Kirill can push that half (ordering rule 25)."""
     production = re.search(r'^IMAGE="(.+)"$', (REPO / "ops" / "start_qdrant.sh").read_text(), re.M).group(1)
     assert job["services"]["qdrant"]["image"].split("@")[0] == production
 
@@ -44,7 +47,9 @@ def test_the_postgres_tests_are_required_and_use_the_service(request, job):
     server = fixture.external_server(job["env"]["RMP_PG_IT_URL"])
     assert job["services"]["postgres"]["ports"] == [f"{server.port}:5432"]
     assert job["env"]["RMP_PG_IT_REQUIRED"] == "1"
-    # Set once, for the whole job, and read by the step that runs every test.
+    # Set once, for the whole job, with nothing beside them (pytest would obey a PYTEST_ADDOPTS), and read by the step
+    # that runs every test.
+    assert set(job["env"]) == {"RMP_PG_IT_URL", "RMP_PG_IT_REQUIRED"}
     assert TEXT.count("RMP_PG_IT_URL") == TEXT.count("RMP_PG_IT_REQUIRED") == 1
     assert {"name": "Unit tests", "run": "python -m pytest tests/ -q"} in job["steps"]
 
@@ -64,7 +69,8 @@ def test_the_check_the_deploy_waits_for_is_test_on_main(workflow):
     assert list(workflow["jobs"]) == ["test"]
     # No name, matrix, condition or continue-on-error: the check is called `test` and fails when a step fails.
     assert set(workflow["jobs"]["test"]) == {"runs-on", "services", "env", "steps"}
-    # YAML 1.1 reads the key `on` as true.
+    # No env or shell for every job either. YAML 1.1 reads the key `on` as true.
+    assert set(workflow) == {"name", True, "jobs"}
     assert workflow[True]["push"] == {"branches": ["main"]}
 
 
