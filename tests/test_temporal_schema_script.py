@@ -1,4 +1,5 @@
-"""ops/temporal_schema.sh, which updates the schema of Temporal's two databases, against a fake docker.
+"""ops/temporal_schema.sh, which updates the schema of Temporal's two databases, and the parts of its runbook that
+depend on code, against a fake docker.
 
 The script's PATH holds the fake docker alone, so no tool it calls by name is the host's, and a script that names docker
 by a path is not run at all: the production guard does not see a child process's own calls. The fake records each
@@ -14,23 +15,32 @@ from pathlib import Path
 
 import pytest
 
+from app.status import IDLE_BLOCKING
+from ops import restore_drill as drill
+
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "ops" / "temporal_schema.sh"
+RUNBOOK = REPO / "docs" / "runbooks" / "temporal-schema.md"
 IMAGE = "temporalio/admin-tools:1.30.1@sha256:4db77a7fd8a7663dfabce417d861117ad82ab88edc1bb8667d3b317d50d42cd3"
 # A dummy password: docker must get it by name, and nothing may show it.
 PASSWORD = "dummy-temporal-password-" + secrets.token_hex(8)
 
 FAKE_DOCKER = f"#!{sys.executable}\n" + r'''
-"""docker, as far as the script uses it. Each call's argv and the SQL_PASSWORD in its environment (null when unset) go
-to ${FAKE_STATE}/docker.log. FAKE_DOCKER_FAIL=<database> ends that database's run with FAKE_DOCKER_CODE."""
+"""docker, as far as the script and the runbook's rehearsal use it. Each call's argv, the SQL_PASSWORD in its
+environment (null when unset) and what `exec -i` reads go to ${FAKE_STATE}/docker.log. FAKE_DOCKER_FAIL=<database> ends
+the schema tool's run on that database with FAKE_DOCKER_CODE."""
 import json, os, sys
 argv = sys.argv[1:]
+call = {"argv": argv, "password": os.environ.get("SQL_PASSWORD")}
+if argv[:2] == ["exec", "-i"]:
+    call["stdin"] = sys.stdin.read()
 with open(os.path.join(os.environ["FAKE_STATE"], "docker.log"), "a") as log:
-    log.write(json.dumps({"argv": argv, "password": os.environ.get("SQL_PASSWORD")}) + "\n")
-if argv[argv.index("--database") + 1] == os.environ["FAKE_DOCKER_FAIL"]:
-    print("Unable to update SQL schema.", file=sys.stderr)
-    sys.exit(int(os.environ["FAKE_DOCKER_CODE"]))
-print("UpdateSchemaTask done", file=sys.stderr)
+    log.write(json.dumps(call) + "\n")
+if "temporal-sql-tool" in argv:
+    if argv[argv.index("--database") + 1] == os.environ.get("FAKE_DOCKER_FAIL"):
+        print("Unable to update SQL schema.", file=sys.stderr)
+        sys.exit(int(os.environ["FAKE_DOCKER_CODE"]))
+    print("UpdateSchemaTask done", file=sys.stderr)
 '''
 
 
@@ -43,27 +53,37 @@ def schema(tmp_path):
     (fake / "docker").chmod(0o755)
     log = state / "docker.log"
 
-    def run(*args, password=PASSWORD, fail="", code=1):
-        """The script with ``args``, its output in one stream as an operator sees it; ``password`` None leaves
-        TEMPORAL_POSTGRES_PWD unset, and ``fail`` names the database whose run ends with ``code``."""
-        assert not re.search(r"/docker\b", SCRIPT.read_text()), f"{SCRIPT} names docker by a path"
+    def bash(script, *args, **env):
+        """``script`` with ``args``, its output in one stream as an operator sees it."""
+        assert not re.search(r"/docker\b", script.read_text()), f"{script} names docker by a path"
         log.unlink(missing_ok=True)
-        env = {"PATH": str(fake), "FAKE_STATE": str(state), "FAKE_DOCKER_FAIL": fail, "FAKE_DOCKER_CODE": str(code)}
-        if password is not None:
-            env["TEMPORAL_POSTGRES_PWD"] = password
-        return subprocess.run([shutil.which("bash"), str(SCRIPT), *args], env=env, cwd=tmp_path, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        return subprocess.run([shutil.which("bash"), str(script), *args], cwd=tmp_path, text=True, timeout=60,
+                              env={"PATH": str(fake), "FAKE_STATE": str(state), **env},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def run(*args, password=PASSWORD, fail="", code=1):
+        """The script with ``args``; ``password`` None leaves TEMPORAL_POSTGRES_PWD unset, and ``fail`` names the
+        database whose run ends with ``code``."""
+        env = {} if password is None else {"TEMPORAL_POSTGRES_PWD": password}
+        return bash(SCRIPT, *args, FAKE_DOCKER_FAIL=fail, FAKE_DOCKER_CODE=str(code), **env)
+
+    def paste(commands):
+        """``commands`` of the runbook, with the plain tools they use beside the fake docker."""
+        for tool in ("bash", "ls", "sed", "sleep", "sort", "tail", "timeout"):
+            (fake / tool).symlink_to(shutil.which(tool))
+        (tmp_path / "pasted.sh").write_text(commands)
+        return bash(tmp_path / "pasted.sh")
 
     def calls():
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    return type("Schema", (), {"run": staticmethod(run), "calls": staticmethod(calls),
+    return type("Schema", (), {"run": staticmethod(run), "paste": staticmethod(paste), "calls": staticmethod(calls),
                                "argvs": staticmethod(lambda: [call["argv"] for call in calls()])})
 
 
-def _update(database, schema_dir):
+def _update(database, schema_dir, network="host"):
     """The one docker command for ``database``, from the image's schema files under ``schema_dir``."""
-    return ["run", "--rm", "--network", "host", "-e", "SQL_PASSWORD", IMAGE,
+    return ["run", "--rm", "--network", network, "-e", "SQL_PASSWORD", IMAGE,
             "temporal-sql-tool", "--plugin", "postgres12", "--endpoint", "127.0.0.1", "--port", "5432",
             "--user", "temporal", "--database", database,
             "update-schema", "--schema-dir", f"/etc/temporal/schema/postgresql/v12/{schema_dir}/versioned"]
@@ -103,13 +123,16 @@ def test_no_destructive_subcommand_or_quiet_flag(schema):
     assert re.findall(r"\b(?:setup|create|drop|overwrite|force|quiet)\b", code) == []
 
 
+USAGE = "usage: ops/temporal_schema.sh <Temporal server version>, one of: "
+
+
 @pytest.mark.parametrize("args, password, reason", [
-    pytest.param((), PASSWORD, "usage: ", id="no version"),
-    pytest.param(("",), PASSWORD, "usage: ", id="an empty version"),
-    pytest.param(("1.31.0",), PASSWORD, "one of: 1.30.1", id="a version without an image"),
-    pytest.param(("1.30",), PASSWORD, "one of: 1.30.1", id="a version without its patch"),
-    pytest.param(("@",), PASSWORD, "one of: 1.30.1", id="the subscript for every version"),
-    pytest.param(("1.30.1", "1.31.0"), PASSWORD, "usage: ", id="two versions"),
+    pytest.param((), PASSWORD, USAGE, id="no version"),
+    pytest.param(("",), PASSWORD, USAGE, id="an empty version"),
+    pytest.param(("1.29.0",), PASSWORD, USAGE, id="a version without an image"),
+    pytest.param(("1.30",), PASSWORD, USAGE, id="a version without its patch"),
+    pytest.param(("@",), PASSWORD, USAGE, id="the subscript for every version"),
+    pytest.param(("1.30.1", "1.29.0"), PASSWORD, USAGE, id="two versions"),
     pytest.param(("1.30.1",), None, "refused: TEMPORAL_POSTGRES_PWD is not set", id="no password"),
     pytest.param(("1.30.1",), "", "refused: TEMPORAL_POSTGRES_PWD is not set", id="an empty password"),
 ])
@@ -138,3 +161,46 @@ def test_each_version_runs_its_own_image_by_digest():
     assert all(versions), pins
     unit = (REPO / "ops" / "systemd" / "temporal.service").read_text()
     assert re.search(r"\btemporalio/server:([\d.]+)", unit).group(1) in [version.group(1) for version in versions]
+
+
+def _blocks(heading):
+    """The shell blocks under the runbook's ``heading``."""
+    section = RUNBOOK.read_text(encoding="utf-8").split(f"\n### {heading}\n", 1)[1].split("\n##", 1)[0]
+    return re.findall(r"```bash\n(.*?)```", section, re.S)
+
+
+def test_the_rehearsal_reaches_only_its_own_container(schema, tmp_path):
+    """The runbook's rehearsal and its clean-up as an operator pastes them, but for the version and the two paths. It
+    runs the script with the container's network put in place of the host's, so docker's options reworded in the script
+    alone would send the rehearsal to production's databases."""
+    for stamp in ("20261223T031501Z", "20261224T031501Z"):
+        (tmp_path / "backups" / stamp).mkdir(parents=True)
+        for database in ("temporal", "temporal_visibility"):
+            (tmp_path / "backups" / stamp / f"{database}.dump").write_text(f"{database} of {stamp}")
+    commands = re.sub(r"^T=.*$", "T=1.30.1", "".join(_blocks("4. Rehearsal")), flags=re.M)
+    for ours, here in (("/root/.openclaw/rmp/ops/", f"{REPO}/ops/"),
+                       ("/root/.openclaw/rmp/data/backups/", f"{tmp_path}/backups/")):
+        assert commands.count(ours) == 1, ours
+        commands = commands.replace(ours, here)
+    result = schema.paste(commands)
+    assert result.returncode == 0 and "ready\n" in result.stdout, result.stdout
+    container = "rmp-temporal-rehearsal"
+    started, *updates = [argv for argv in schema.argvs() if argv[0] == "run"]
+    # No network, no published port, nothing mounted, and production's Postgres version.
+    assert started == ["run", "-d", "--name", container, "--network", "none", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+                       "postgres:16.16"]
+    assert updates == [_update("temporal", "temporal", network=f"container:{container}"),
+                       _update("temporal_visibility", "visibility", network=f"container:{container}")]
+    # Between the start and the updates, each database comes from its own dump in the newest backup.
+    assert [call.get("stdin") for call in schema.calls() if call["argv"][0] == "run" or "stdin" in call] == [
+        None, "temporal of 20261224T031501Z", "temporal_visibility of 20261224T031501Z", None, None]
+    assert all(container in " ".join(argv) for argv in schema.argvs())
+    assert schema.argvs()[-1] == ["rm", "-f", "-v", container]
+
+
+def test_the_idle_check_names_every_busy_status_and_coding_unit():
+    """A status or a unit that the runbook's check leaves out would let a restart of Temporal end that work."""
+    [check] = _blocks("Is Aura idle")
+    [statuses] = re.findall(r"status IN \(([^)]*)\)", check)
+    assert set(re.findall(r"'(\w+)'", statuses)) == IDLE_BLOCKING
+    assert set(re.findall(r"'(aura-[^']*)'", check)) == set(drill.CODING_UNITS)
