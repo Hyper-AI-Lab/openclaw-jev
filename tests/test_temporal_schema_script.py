@@ -1,9 +1,9 @@
 """ops/temporal_schema.sh, which updates the schema of Temporal's two databases, and the parts of its runbook that
 depend on code, against a fake docker.
 
-The script's PATH holds the fake docker alone, so no tool it calls by name is the host's, and a script that names docker
-by a path is not run at all: the production guard does not see a child process's own calls. The fake records each
-call's argv and the SQL_PASSWORD in its environment, and prints the line temporal-sql-tool ends on.
+The script's PATH holds the fake docker alone, so no tool it calls by name is the host's. Nothing runs when the script
+names docker by a path, and DOCKER_HOST names no daemon: the production guard does not see a child process's own calls.
+The fake records each call's argv and the SQL_PASSWORD in its environment, and prints the line temporal-sql-tool ends on.
 """
 import json
 import re
@@ -55,10 +55,12 @@ def schema(tmp_path):
 
     def bash(script, *args, **env):
         """``script`` with ``args``, its output in one stream as an operator sees it."""
-        assert not re.search(r"/docker\b", script.read_text()), f"{script} names docker by a path"
+        for file in (SCRIPT, script):    # what is pasted runs the script too
+            assert not re.search(r"/docker\b", file.read_text()), f"{file} names docker by a path"
         log.unlink(missing_ok=True)
         return subprocess.run([shutil.which("bash"), str(script), *args], cwd=tmp_path, text=True, timeout=60,
-                              env={"PATH": str(fake), "FAKE_STATE": str(state), **env},
+                              env={"PATH": str(fake), "FAKE_STATE": str(state),
+                                   "DOCKER_HOST": f"unix://{state}/no-daemon.sock", **env},
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def run(*args, password=PASSWORD, fail="", code=1):
