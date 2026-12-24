@@ -101,7 +101,7 @@ Aura is a **three-layer system** on one machine:
 | `openclaw-gateway` | Slack + agent gateway; env from `/etc/openclaw/openclaw.env`; **ExecStartPre:** `ops/sync_nvidia_keys.py`, non-blocking (`-`) |
 | `rmp-api` | FastAPI; `/etc/rmp/rmp.env` + `/etc/openclaw/openclaw.env`; non-blocking key sync pre-start |
 | `rmp-worker` | Temporal worker (`openclaw-tasks` queue); same env + non-blocking key sync |
-| `temporal` | Official Temporal server 1.30.1 on this host's Postgres (`temporal`, `temporal_visibility`), frontend `127.0.0.1:7233`. One node, not Temporal Cloud. |
+| `temporal` | Official Temporal server 1.30.1 on this host's Postgres (`temporal`, `temporal_visibility`), frontend `127.0.0.1:7233`. One node, not Temporal Cloud. Its schema and its upgrades: [`docs/runbooks/temporal-schema.md`](docs/runbooks/temporal-schema.md). |
 | `rmp-canary.timer` | Hourly health check (`*:07`) |
 | `rmp-canary-sentinel.timer` | Every 30 min: health/memory canaries, runtime code sync, LLM usage (24 h budget, live context > 60k, abort rate > 10%) → ops Slack alert with a 4 h cooldown |
 | `rmp-temporal-watchdog.timer` | Every 5 min Temporal probe. Full recovery (`ops/temporal_recover.sh`) only when the probe itself exits 1 |
@@ -775,6 +775,7 @@ make rollback               # return to dev quiet mode (ops/rollback_dev.sh)
 venv/bin/python -m ops.reconcile_vectors [--apply]    # Postgres vs Qdrant diff (dry run by default)
 venv/bin/python -m app.production.canary_sentinel     # canaries + invariants now (pages on failure)
 venv/bin/python -m pytest tests/ -q                   # hermetic: always a private SQLite database
+bash ops/temporal_schema.sh <server version>          # Temporal's schema; run it as docs/runbooks/temporal-schema.md says
 
 python3 ops/llm_usage_report.py      # daily per-key usage by source
 python3 ops/nvidia_key_probe.py      # live NVIDIA smoke test on all keys
