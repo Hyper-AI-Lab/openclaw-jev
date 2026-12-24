@@ -64,7 +64,7 @@ A task whose `task_type` is `canary` or `heartbeat` does not count. Anything els
 
 `T` is the version you upgrade to, 1.31.7 in the examples: set it in every shell you use. Work in `tmux` or `screen`, so that a lost connection does not end a command halfway.
 
-**Where you can stop:** until step 5 nothing in production changes. After step 6 the old server runs on the new schema, for as long as you like. Whenever you stop after step 5, do [step 9](#9-re-arm-the-watchdog) first.
+**Where you can stop:** until step 5 nothing in production changes. After step 6 the old server runs on the new schema, for as long as you like. Whenever you stop after step 5, do [step 9](#9-re-arm-the-watchdog) first. After a reboot, do [step 5](#5-quiesce) again before you go on: the watchdog's timer starts with the host.
 
 ### 1. Plan
 
@@ -111,7 +111,7 @@ Take a fresh verified backup with the block of that name in [schema-migrations.m
 Update a copy of both databases first: the backup's dumps, in a throwaway Postgres of production's version (`SHOW server_version`: 16.16). The container has no network, so nothing else reaches the copy, and nothing in this block can reach production's Postgres. The script runs as deployed, with that container's network in place of the host's; it insists on a password, but this server asks for none.
 
 ```bash
-T=1.31.7
+T=1.31.7    # your T, not the example's
 B="$(ls -1d /root/.openclaw/rmp/data/backups/2*/ | sort | tail -1)"; echo "$B"    # step 3's backup
 docker run -d --name rmp-temporal-rehearsal --network none -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16.16
 timeout 60 bash -c 'until docker exec rmp-temporal-rehearsal pg_isready -q -h 127.0.0.1; do sleep 1; done' && echo ready
@@ -165,11 +165,11 @@ In the idle window, run [the script](#the-script) with your T, not the example's
 
    ```bash
    systemctl reset-failed temporal.service
-   flock -w 600 /run/rmp-code-reload.lock systemctl restart temporal.service
-   bash /root/.openclaw/rmp/ops/wait_temporal.sh && systemctl start rmp-worker.service && echo up
+   flock -w 600 /run/rmp-code-reload.lock systemctl restart temporal.service &&
+     bash /root/.openclaw/rmp/ops/wait_temporal.sh && systemctl start rmp-worker.service && echo up
    ```
 
-`up` comes once Temporal answers and the worker runs, within two minutes. Without it, look at `journalctl -u temporal.service -n 50 --no-pager`. A `version mismatch` there means that a database has a schema older than the server needs: run [the script](#the-script) with T, then this block again. For anything else: [the previous server](#if-the-new-server-does-not-work).
+`up` comes once Temporal answers and the worker runs, within two minutes. Nothing at all after 10 minutes means that a deploy, a code reload or a restore held the lock and nothing was restarted: run the block again once it has ended. Otherwise look at `journalctl -u temporal.service -n 50 --no-pager`. A `version mismatch` there means that a database has a schema older than the server needs: run [the script](#the-script) with T, then this block again. For anything else: [the previous server](#if-the-new-server-does-not-work).
 
 `reset-failed` and the worker's start are for a server that did not come up: after ten starts within 10 minutes, systemd refuses to start Temporal again and leaves `rmp-worker` stopped, even once Temporal is back.
 
@@ -212,11 +212,11 @@ Fix the cause and run [the script](#the-script) again. It goes on from the recor
 ```bash
 cp -a /var/backups/rmp-units/YYYYMMDDTHHMMSSZ/. /etc/systemd/system/ && systemctl daemon-reload
 systemctl reset-failed temporal.service
-flock -w 600 /run/rmp-code-reload.lock systemctl restart temporal.service
-bash /root/.openclaw/rmp/ops/wait_temporal.sh && systemctl start rmp-worker.service && echo up
+flock -w 600 /run/rmp-code-reload.lock systemctl restart temporal.service &&
+  bash /root/.openclaw/rmp/ops/wait_temporal.sh && systemctl start rmp-worker.service && echo up
 ```
 
-After `up`, do steps [8](#8-verify), with the previous image, and [9](#9-re-arm-the-watchdog). Then revert step 7's pull request, or the next install of a unit file brings the new server back. The new schema stays. Without `up`, Temporal's log says why, as in step 7.
+After `up`, do steps [8](#8-verify), with the previous image, and [9](#9-re-arm-the-watchdog). Then revert step 7's pull request, or the next install of a unit file brings the new server back. The new schema stays. Without `up`, step 7 says where to look.
 
 ### Last resort: the dumps
 
