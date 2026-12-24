@@ -27,7 +27,7 @@ from temporalio import workflow  # noqa: E402
 from temporalio.client import WorkflowHistory  # noqa: E402
 from temporalio.worker import Replayer  # noqa: E402
 
-from app.temporal_control import connect_temporal  # noqa: E402
+from app.temporal_control import connect_temporal, exit_now  # noqa: E402
 from worker import WORKFLOWS  # noqa: E402
 
 RUNNING = 'ExecutionStatus="Running"'
@@ -94,4 +94,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_now(main())

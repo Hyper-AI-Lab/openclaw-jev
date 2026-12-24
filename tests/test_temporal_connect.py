@@ -3,6 +3,9 @@ ended through it."""
 import ast
 import asyncio
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -322,3 +325,31 @@ def test_client_connect_appears_twice():
             continue  # a file that does not parse
         found += [str(path.relative_to(REPO))] * len(_client_connects(tree))
     assert found == ["app/temporal_control.py", "ops/temporal_healthcheck.py"]
+
+
+ENDS = """
+import atexit, logging, os
+from app.temporal_control import exit_now
+atexit.register(os.abort)
+logging.basicConfig(level=logging.INFO)
+print("the answer")
+logging.info("the log")
+exit_now(3)
+"""
+
+
+def test_exit_now_writes_the_output_and_skips_the_interpreters_shutdown():
+    run = subprocess.run([sys.executable, "-c", ENDS], cwd=REPO, capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "PYTHONPATH": str(REPO)})
+    assert (run.returncode, run.stdout) == (3, "the answer\n"), run.stderr
+    assert "the log" in run.stderr
+
+
+def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdown():
+    """The client's threads can crash that shutdown after the tool's work is done, and its caller or systemd then takes
+    the tool for failed."""
+    tools = {path.name: text for path in _guarded_files() if path.parent == REPO / "ops" and path.suffix == ".py"
+             for text in [path.read_text(encoding="utf-8")] if "connect_temporal(" in text or "Client.connect(" in text}
+    assert set(tools) >= {"coding_deploy.py", "replay_live.py", "temporal_healthcheck.py", "temporal_purge_running.py",
+                          "workflow_janitor.py"}
+    assert [name for name, text in tools.items() if "exit_now(" not in text and "os._exit(" not in text] == []

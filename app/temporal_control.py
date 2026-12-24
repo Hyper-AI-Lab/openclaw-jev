@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Coroutine, Dict, List, Optional, Set, Tuple
+import os
+import sys
+from typing import Any, Coroutine, Dict, List, NoReturn, Optional, Set, Tuple
 
 from sqlalchemy import select
 from temporalio.client import Client, WorkflowExecutionStatus
@@ -24,6 +26,16 @@ _clients: Dict[int, Tuple[asyncio.AbstractEventLoop, Optional[Client], asyncio.L
 _background: Set[asyncio.Task] = set()
 # How long a cancel that waits for Aura's runs to abort (the sentinel, a short-lived process) waits.
 ABORT_WAIT_SEC = 30
+
+
+def exit_now(code: int) -> NoReturn:
+    """End a command-line tool that used a Temporal client: write its output, then exit with ``code`` at once. The
+    client's native threads can crash the interpreter's shutdown (``PyGILState_Release`` while it finalizes), and the
+    crash would replace the exit status of a tool whose work is done."""
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 async def connect_temporal(*, attempts: int = 1, delay_sec: float = 1.0) -> Client:
