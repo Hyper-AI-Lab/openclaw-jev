@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -24,6 +25,7 @@ from app.production.readiness import (
     run_all_checks,
 )
 
+REPO = Path(__file__).resolve().parents[1]
 TEMPORAL_UNIT = "/etc/systemd/system/temporal.service"
 
 
@@ -303,17 +305,16 @@ def test_openai_key_check_is_non_blocking():
         assert "openai_key_missing" in r.message
 
 
-def test_temporal_persistence_requires_postgres(monkeypatch, tmp_path):
+def _temporal_persistence(monkeypatch, tmp_path, unit_text):
+    """The check on a host whose Temporal unit holds ``unit_text`` and whose two Postgres schemas answer."""
     from app.production import readiness as rd
 
     unit = tmp_path / "temporal.service"
-    unit.write_text(
-        "ExecStart=/usr/bin/docker run -e DB=postgres12 temporalio/auto-setup:1.30.1\n"
-    )
+    unit.write_text(unit_text)
     orig_open = open
 
     def fake_open(path, *args, **kwargs):
-        if str(path) == "/etc/systemd/system/temporal.service":
+        if str(path) == TEMPORAL_UNIT:
             return orig_open(unit, *args, **kwargs)
         return orig_open(path, *args, **kwargs)
 
@@ -323,10 +324,21 @@ def test_temporal_persistence_requires_postgres(monkeypatch, tmp_path):
         "_temporal_postgres_schemas",
         lambda: {"temporal": True, "temporal_visibility": True},
     )
-    r = rd.check_temporal_persistence()
+    return rd.check_temporal_persistence()
+
+
+def test_temporal_persistence_requires_postgres(monkeypatch, tmp_path):
+    # The tracked unit itself, so this fails when it no longer runs the Postgres server.
+    r = _temporal_persistence(monkeypatch, tmp_path, (REPO / "ops/systemd/temporal.service").read_text())
     assert r.status == "pass"
     assert r.details["temporal"] is True
     assert r.details["temporal_visibility"] is True
+
+
+def test_temporal_persistence_warns_on_start_dev(monkeypatch, tmp_path):
+    r = _temporal_persistence(monkeypatch, tmp_path, "[Service]\nExecStart=/usr/bin/temporal server start-dev\n")
+    # The message too: a unit without Postgres warns as well.
+    assert (r.status, r.message) == ("warn", "Temporal unit still runs start-dev")
 
 
 def test_safe_harbor_pass_when_auto_restart_off(monkeypatch):
