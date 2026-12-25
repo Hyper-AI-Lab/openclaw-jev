@@ -81,7 +81,12 @@ def test_every_registered_workflow_type_has_a_replay_fixture():
     assert {cls.__name__ for cls in worker.WORKFLOWS} <= {workflow_type for workflow_type, _keys in EXPECTED.values()}
 
 
+@pytest.fixture(scope="module")
+def no_unfinished_workflows():
+    temporal_env.collect_unfinished_workflows()
+
+
 @pytest.mark.parametrize("name, key", CASES, ids=[f"{name}:{key}" for name, key in CASES])
-async def test_every_history_replays_on_the_current_code(name, key):
+async def test_every_history_replays_on_the_current_code(name, key, no_unfinished_workflows):
     replayer = Replayer(workflows=worker.WORKFLOWS, workflow_runner=temporal_env.WORKFLOW_RUNNER)
     await replayer.replay_workflow(history(recorded(name)[key]))
