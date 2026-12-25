@@ -328,12 +328,15 @@ def test_client_connect_appears_twice():
 
 
 ENDS = """
-import atexit, logging, os
+import atexit, logging, os, sys
 from app.temporal_control import exit_now
+class Handler(logging.Handler):
+    def flush(self):
+        os.write(2, b"the log, ")
+handler = Handler()
 atexit.register(os.abort)
-logging.basicConfig(level=logging.INFO)
 print("the answer")
-logging.info("the log")
+sys.stderr.write("the errors")
 exit_now(3)
 """
 
@@ -342,14 +345,42 @@ def test_exit_now_writes_the_output_and_skips_the_interpreters_shutdown():
     run = subprocess.run([sys.executable, "-c", ENDS], cwd=REPO, capture_output=True, text=True, timeout=120,
                          env={**os.environ, "PYTHONPATH": str(REPO)})
     assert (run.returncode, run.stdout) == (3, "the answer\n"), run.stderr
-    assert "the log" in run.stderr
+    assert run.stderr.endswith("the log, the errors")
+
+
+def _runs_as_a_program(tree: ast.AST) -> bool:
+    return any(isinstance(node, ast.If) and "'__main__'" in ast.dump(node.test) for node in ast.walk(tree))
+
+
+def _imports_temporal(tree: ast.AST) -> bool:
+    """Any import of the SDK or of app.temporal_control, under whatever name and wherever in the file."""
+    names = [f"{node.module}.{alias.name}." if isinstance(node, ast.ImportFrom) else f"{alias.name}."
+             for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names]
+    return any(name.startswith(("temporalio.", "app.temporal_control.")) for name in names)
+
+
+def _leaves_at_once(tree: ast.AST) -> bool:
+    calls = [node.func for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    return any(getattr(func, "id", getattr(func, "attr", None)) in ("exit_now", "_exit") for func in calls)
 
 
 def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdown():
     """The client's threads can crash that shutdown after the tool's work is done, and its caller or systemd then takes
-    the tool for failed."""
-    tools = {path.name: text for path in _guarded_files() if path.parent == REPO / "ops" and path.suffix == ".py"
-             for text in [path.read_text(encoding="utf-8")] if "connect_temporal(" in text or "Client.connect(" in text}
-    assert set(tools) >= {"coding_deploy.py", "replay_live.py", "temporal_healthcheck.py", "temporal_purge_running.py",
-                          "workflow_janitor.py"}
-    assert [name for name, text in tools.items() if "exit_now(" not in text and "os._exit(" not in text] == []
+    the tool for failed. The API is a service: it stops on a signal, which never reaches that shutdown."""
+    tools = {str(path.relative_to(REPO)): tree for folder in ("app", "ops") for path in sorted((REPO / folder).rglob("*.py"))
+             for tree in [ast.parse(path.read_text(encoding="utf-8"))] if _runs_as_a_program(tree) and _imports_temporal(tree)}
+    tools.pop("app/api/server.py")
+    assert set(tools) >= {"app/production/canary_sentinel.py", "ops/coding_deploy.py", "ops/replay_live.py",
+                          "ops/temporal_healthcheck.py", "ops/temporal_purge_running.py", "ops/workflow_janitor.py"}
+    assert [name for name, tree in tools.items() if not _leaves_at_once(tree)] == []
+
+
+@pytest.mark.parametrize("tool", [
+    "from app.temporal_control import connect_temporal as connect\nif __name__ == '__main__':\n    main()",
+    "import app.temporal_control as control\nif __name__ == '__main__':\n    main()",
+    "from app import temporal_control\nif __name__ == '__main__':\n    main()",
+    "def main():\n    from temporalio.worker import Replayer\nif __name__ == '__main__':\n    main()  # no exit_now(",
+], ids=["alias", "module-alias", "from-the-package", "inside-a-function"])
+def test_the_rule_sees_a_later_tool_however_it_imports_the_client(tool):
+    tree = ast.parse(tool)
+    assert _runs_as_a_program(tree) and _imports_temporal(tree) and not _leaves_at_once(tree)
