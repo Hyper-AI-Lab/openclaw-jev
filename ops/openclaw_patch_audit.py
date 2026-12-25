@@ -13,7 +13,11 @@ thinking backport is satisfied by releases that ship GPT-6 (``OPENAI_GPT_6_MODEL
 the local placement cleanup skip applies only where the old cleanup loop exists (2026.9.1;
 2026.9.7 reworked startup placement work).
 
-    python3 ops/openclaw_patch_audit.py [DIST_DIR]
+One patch is outside the dist: Slack's Socket Mode client is in the Slack plugin, an npm project of
+its own. The installed dist is audited with the installed plugins, another dist only with the
+directory given for it.
+
+    python3 ops/openclaw_patch_audit.py [DIST_DIR [PLUGINS_DIR]]
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
 DEFAULT_DIST = Path("/usr/lib/node_modules/openclaw/dist")
+DEFAULT_PLUGINS = Path("/root/.openclaw/npm/projects")
 
 
 @dataclass(frozen=True)
@@ -76,6 +81,12 @@ PATCHES: Sequence[Patch] = (
 )
 
 
+# The connector of Slack's Socket Mode client that offers HTTP/2 to a WebSocket (patch_openclaw.sh says why it may not).
+# A client without it, or no Slack plugin at all, needs no patch.
+SLACK_SOCKET_CLIENT = "**/@slack/socket-mode/dist/src/SlackWebSocket.js"
+SLACK_SOCKET_UNPATCHED = "buildConnector)({})"
+
+
 def dist_texts(dist: Path) -> Dict[Path, str]:
     return {path: path.read_text(encoding="utf-8", errors="replace")
             for path in sorted(dist.rglob("*")) if path.suffix in (".js", ".mjs") and path.is_file()}
@@ -99,9 +110,17 @@ def audit(dist: Path, patches: Iterable[Patch] = PATCHES) -> List[str]:
     return failures
 
 
+def audit_plugins(plugins: Path) -> List[str]:
+    """Failures in the plugins' npm projects, one line each: every installed copy of Slack's client counts."""
+    return [f"unpatched code left for slack-socket-http1: {path.relative_to(plugins)}"
+            for path in sorted(plugins.glob(SLACK_SOCKET_CLIENT))
+            if SLACK_SOCKET_UNPATCHED in path.read_text(encoding="utf-8", errors="replace")]
+
+
 def main(argv: Sequence[str]) -> int:
     dist = Path(argv[0]) if argv else DEFAULT_DIST
-    failures = audit(dist)
+    plugins = Path(argv[1]) if len(argv) > 1 else DEFAULT_PLUGINS if dist == DEFAULT_DIST else None
+    failures = audit(dist) + (audit_plugins(plugins) if plugins else [])
     for failure in failures:
         print(f"ERROR: {failure}")
     if failures:
@@ -109,6 +128,8 @@ def main(argv: Sequence[str]) -> int:
         print("  Do not start an unpatched gateway.")
         return 1
     print(f"OK: all {len(PATCHES)} RMP patches in place under {dist}")
+    if plugins:
+        print(f"OK: no Slack client under {plugins} offers HTTP/2 to its WebSocket")
     return 0
 
 
