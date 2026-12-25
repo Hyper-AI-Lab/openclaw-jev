@@ -148,5 +148,6 @@ async def test_a_workflow_an_earlier_test_left_unfinished_puts_nothing_into_the_
     await leave_one_unfinished()
     async with await start() as env:
         async with worker(env, Next):
-            await env.client.execute_workflow(Next.run, id="next", task_queue="q")
+            async with asyncio.timeout(30):  # with a stray step in its history, the workflow may never end
+                await env.client.execute_workflow(Next.run, id="next", task_queue="q")
     assert steps == ["started", "next"]

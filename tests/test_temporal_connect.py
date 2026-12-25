@@ -363,14 +363,16 @@ def _leaves_at_once(tree: ast.AST) -> bool:
     """It calls exit_now or os._exit, with a status it worked out: a fixed one would hide a failure."""
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
     return any(getattr(call.func, "id", getattr(call.func, "attr", None)) in ("exit_now", "_exit")
-               and not any(isinstance(status, ast.Constant) for status in call.args) for call in calls)
+               and not any(isinstance(status, ast.Constant) for status in [*call.args, *(k.value for k in call.keywords)])
+               for call in calls)
 
 
 def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdown():
     """The client's threads can crash that shutdown after the tool's work is done, and its caller or systemd then takes
     the tool for failed. The API is a service: it stops on a signal, which never reaches that shutdown."""
     tools = {str(path.relative_to(REPO)): tree for folder in ("app", "ops") for path in sorted((REPO / folder).rglob("*.py"))
-             for tree in [ast.parse(path.read_text(encoding="utf-8"))] if _runs_as_a_program(tree) and _imports_temporal(tree)}
+             for tree in [ast.parse(path.read_text(encoding="utf-8"))]
+             if (path.parent == REPO / "ops" or _runs_as_a_program(tree)) and _imports_temporal(tree)}
     tools.pop("app/api/server.py")
     assert set(tools) >= {"app/production/canary_sentinel.py", "ops/coding_deploy.py", "ops/replay_live.py",
                           "ops/temporal_healthcheck.py", "ops/temporal_purge_running.py", "ops/workflow_janitor.py"}
@@ -383,7 +385,8 @@ def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdow
     "from app import temporal_control\nif __name__ == '__main__':\n    main()",
     "def main():\n    from temporalio.worker import Replayer\nif __name__ == '__main__':\n    main()  # no exit_now(",
     "from app.temporal_control import connect_temporal, exit_now\nif __name__ == '__main__':\n    main()\n    exit_now(0)",
-], ids=["alias", "module-alias", "from-the-package", "inside-a-function", "a-fixed-status"])
+    "from app.temporal_control import connect_temporal, exit_now\nif __name__ == '__main__':\n    main()\n    exit_now(code=0)",
+], ids=["alias", "module-alias", "from-the-package", "inside-a-function", "a-fixed-status", "a-fixed-status-by-name"])
 def test_the_rule_catches_a_later_tool_however_it_is_written(tool):
     tree = ast.parse(tool)
     assert _runs_as_a_program(tree) and _imports_temporal(tree) and not _leaves_at_once(tree)
