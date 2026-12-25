@@ -360,8 +360,10 @@ def _imports_temporal(tree: ast.AST) -> bool:
 
 
 def _leaves_at_once(tree: ast.AST) -> bool:
-    calls = [node.func for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    return any(getattr(func, "id", getattr(func, "attr", None)) in ("exit_now", "_exit") for func in calls)
+    """It calls exit_now or os._exit, with a status it worked out: a fixed one would hide a failure."""
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    return any(getattr(call.func, "id", getattr(call.func, "attr", None)) in ("exit_now", "_exit")
+               and not any(isinstance(status, ast.Constant) for status in call.args) for call in calls)
 
 
 def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdown():
@@ -380,7 +382,8 @@ def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdow
     "import app.temporal_control as control\nif __name__ == '__main__':\n    main()",
     "from app import temporal_control\nif __name__ == '__main__':\n    main()",
     "def main():\n    from temporalio.worker import Replayer\nif __name__ == '__main__':\n    main()  # no exit_now(",
-], ids=["alias", "module-alias", "from-the-package", "inside-a-function"])
-def test_the_rule_sees_a_later_tool_however_it_imports_the_client(tool):
+    "from app.temporal_control import connect_temporal, exit_now\nif __name__ == '__main__':\n    main()\n    exit_now(0)",
+], ids=["alias", "module-alias", "from-the-package", "inside-a-function", "a-fixed-status"])
+def test_the_rule_catches_a_later_tool_however_it_is_written(tool):
     tree = ast.parse(tool)
     assert _runs_as_a_program(tree) and _imports_temporal(tree) and not _leaves_at_once(tree)

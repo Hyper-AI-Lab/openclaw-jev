@@ -141,8 +141,9 @@ async def test_a_workflow_an_earlier_test_left_unfinished_puts_nothing_into_the_
         async with await temporal_env.time_skipping() as env:
             async with worker(env, CutOff):
                 await env.client.start_workflow(CutOff.run, id="cut-off", task_queue="q")
-                while not steps:
-                    await asyncio.sleep(0.01)
+                async with asyncio.timeout(30):
+                    while not steps:
+                        await asyncio.sleep(0.01)
 
     await leave_one_unfinished()
     async with await start() as env:
