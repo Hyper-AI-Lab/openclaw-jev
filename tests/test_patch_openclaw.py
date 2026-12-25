@@ -19,9 +19,9 @@ DUPLICATES = {"2026.9.1": ["builtin-openclaw-zQV8Wwjr.js"],
               "2026.9.7": ["package-update-activation-recovery.mjs", "state/openclaw-state-read.worker.js"]}
 
 
-def patch(dist):
-    return subprocess.run(["bash", str(REPO / "patch_openclaw.sh")], capture_output=True, text=True, timeout=900,
-                          env={**os.environ, "OPENCLAW_DIST_DIR": str(dist)})
+def patch(dist, plugins=None):
+    env = {**os.environ, "OPENCLAW_DIST_DIR": str(dist), **({"OPENCLAW_PLUGINS_DIR": str(plugins)} if plugins else {})}
+    return subprocess.run(["bash", str(REPO / "patch_openclaw.sh")], capture_output=True, text=True, timeout=900, env=env)
 
 
 def snapshot(dist):
@@ -73,3 +73,66 @@ def test_the_pre_flight_rehearses_with_the_same_patcher(tmp_path):
     (tmp_path / "empty").mkdir()
     applied, detail = pf.patches_apply(tmp_path / "empty")
     assert not applied and detail.startswith("ERROR: required patch missing after apply: hook-persistence")
+
+
+SLACK_CLIENT = (FIXTURES.parent / "openclaw_slack" / "SlackWebSocket.js").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def dist(tmp_path):
+    shutil.copytree(FIXTURES / "2026.9.7", tmp_path / "dist")
+    return tmp_path / "dist"
+
+
+def slack_client(plugins, project, text=SLACK_CLIENT):
+    """Slack's Socket Mode client where npm puts it in the Slack plugin's project."""
+    path = plugins.joinpath(project, *"node_modules/@openclaw/slack/node_modules/@slack/bolt/node_modules".split("/"),
+                            "@slack/socket-mode/dist/src/SlackWebSocket.js")
+    path.parent.mkdir(parents=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_every_installed_slack_client_stops_offering_http2_to_its_websocket(tmp_path, dist):
+    plugins = tmp_path / "projects"
+    clients = [slack_client(plugins, f"openclaw-slack-{generation}") for generation in ("old", "new")]
+    other = clients[0].with_name("SocketModeClient.js")
+    other.write_text("buildConnector)({})", encoding="utf-8")
+
+    first = patch(dist, plugins)
+    assert first.returncode == 0, first.stdout[-3000:]
+    for client in clients:
+        assert client.read_text(encoding="utf-8") == SLACK_CLIENT.replace(
+            "buildConnector)({});", "buildConnector)({ allowH2: false /* RMP_SLACK_SOCKET_HTTP1 */ });") != SLACK_CLIENT
+    assert other.read_text(encoding="utf-8") == "buildConnector)({})"
+    assert "Already patched (idempotent re-run)." in patch(dist, plugins).stdout
+
+    # One copy that was missed, as after an update of the plugin alone, fails the audit and is named.
+    clients[1].write_text(SLACK_CLIENT, encoding="utf-8")
+    run = subprocess.run([sys.executable, str(REPO / "ops" / "openclaw_patch_audit.py"), str(dist), str(plugins)],
+                         capture_output=True, text=True)
+    assert run.returncode == 1
+    assert f"unpatched code left for slack-socket-http1: {clients[1].relative_to(plugins)}\n" in run.stdout
+    assert patch(dist, plugins).returncode == 0 and audit.audit_plugins(plugins) == []
+
+
+def test_a_slack_client_without_that_connector_needs_no_patch(tmp_path, dist):
+    later = "const baseConnect = (0, undici_1.buildConnector)({ allowH2: false });\n"
+    client = slack_client(tmp_path / "projects", "openclaw-slack-later", later)
+    assert patch(dist, tmp_path / "projects").returncode == 0
+    assert client.read_text(encoding="utf-8") == later
+    assert audit.audit_plugins(tmp_path / "no-plugins") == []
+
+
+def test_only_the_installed_dist_reaches_the_installed_plugins(dist, monkeypatch, capsys):
+    """The pre-flight and the staging copy patch a dist of their own, on the host that runs production's plugins."""
+    assert "\nPlugins: none beside this dist\n" in patch(dist).stdout
+    asked = []
+    monkeypatch.setattr(audit, "audit", lambda dist: [])
+    monkeypatch.setattr(audit, "audit_plugins", lambda plugins: asked.append(plugins) or [])
+    assert (audit.main([str(dist)]), asked) == (0, [])
+    assert (audit.main([]), audit.main([str(audit.DEFAULT_DIST)])) == (0, 0)
+    assert asked == [audit.DEFAULT_PLUGINS] * 2
+    # The shell script and the audit mean the same two directories.
+    script = (REPO / "patch_openclaw.sh").read_text(encoding="utf-8")
+    assert f"INSTALLED_DIST={audit.DEFAULT_DIST}\n" in script and f"PLUGINS_DIR={audit.DEFAULT_PLUGINS}\n" in script

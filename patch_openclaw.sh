@@ -9,16 +9,24 @@
 #     max-effort OpenAI calls 120s first byte and 30s between chunks
 #   - HTTP 410 skip (model_not_found, not idle-timeout retry)
 #   - skip local placements in the cloud-worker orphan cleanup (startup freeze)
+#   - Slack's Socket Mode over HTTP/1.1 (in the Slack plugin, an npm project outside the dist)
 # Model fallbacks (gpt-6-luna → gpt-oss-20b on NVIDIA) are INTENTIONAL — do not disable them.
 set -euo pipefail
 
 # OPENCLAW_DIST_DIR: another dist to patch (ops/openclaw_preflight.py rehearses a target there).
-DIST_DIR="${OPENCLAW_DIST_DIR:-/usr/lib/node_modules/openclaw/dist}"
+INSTALLED_DIST=/usr/lib/node_modules/openclaw/dist
+DIST_DIR="${OPENCLAW_DIST_DIR:-$INSTALLED_DIST}"
+# OPENCLAW_PLUGINS_DIR: the npm projects of the plugins to patch. A dist elsewhere has none, so it never reaches the installed ones.
+PLUGINS_DIR="${OPENCLAW_PLUGINS_DIR:-}"
+if [ -z "$PLUGINS_DIR" ] && [ "$DIST_DIR" = "$INSTALLED_DIST" ]; then
+    PLUGINS_DIR=/root/.openclaw/npm/projects
+fi
 PATCHED=0
 RMP_GUARD='rmp_(task|verify|intake)_'
 
 echo "=== RMP OpenClaw Patch Script ==="
 echo "Target: $DIST_DIR"
+echo "Plugins: ${PLUGINS_DIR:-none beside this dist}"
 echo ""
 
 if [ ! -d "$DIST_DIR" ]; then
@@ -531,12 +539,24 @@ for f in "${CANDIDATES[@]}"; do
     patch_file "$f"
 done
 
+# A WebSocket needs HTTP/1.1 here, and undici asks for it on a second try. The connector that Slack's Socket Mode client
+# builds offers HTTP/2 on that try too. Slack's main socket host has spoken HTTP/2 since 2026-12-15, so the client never
+# connected again and Aura received nothing from Slack. A client without that connector needs no patch.
+if [ -n "$PLUGINS_DIR" ] && [ -d "$PLUGINS_DIR" ]; then
+    while IFS= read -r f; do
+        grep -qF 'buildConnector)({})' "$f" || continue
+        sed -i 's|buildConnector)({})|buildConnector)({ allowH2: false /* RMP_SLACK_SOCKET_HTTP1 */ })|' "$f"
+        echo "  Patched ${f#"$PLUGINS_DIR"/}: slack-socket-http1"
+        PATCHED=$((PATCHED + 1))
+    done < <(find "$PLUGINS_DIR" -type f -path '*/@slack/socket-mode/dist/src/SlackWebSocket.js')
+fi
+
 echo ""
 echo "Done. Patched/restored $PATCHED files."
 echo "Note: model fallbacks left ENABLED (gpt-6-luna → gpt-oss-20b on NVIDIA)."
 
 # Every patch in place, and none of the code they rewrite left in any copy of it.
-if ! python3 "$(dirname "${BASH_SOURCE[0]}")/ops/openclaw_patch_audit.py" "$DIST_DIR"; then
+if ! python3 "$(dirname "${BASH_SOURCE[0]}")/ops/openclaw_patch_audit.py" "$DIST_DIR" ${PLUGINS_DIR:+"$PLUGINS_DIR"}; then
     exit 1
 fi
 
