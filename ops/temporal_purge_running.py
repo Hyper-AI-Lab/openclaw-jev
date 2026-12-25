@@ -16,7 +16,7 @@ from temporalio.client import WorkflowExecutionStatus
 from app.db.database import AsyncSessionLocal
 from app.db.models import Task
 from app.status import TERMINAL, TaskStatus
-from app.temporal_control import connect_temporal
+from app.temporal_control import connect_temporal, exit_now
 from app.transitions import set_task_status
 
 logger = logging.getLogger("rmp.temporal_purge")
@@ -139,4 +139,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_now(main())

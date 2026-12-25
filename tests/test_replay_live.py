@@ -46,11 +46,13 @@ def recorded():
 REPLAY_CORE = """
 import asyncio, importlib.util, json, sys
 from temporalio.client import WorkflowHistory
+from app.temporal_control import exit_now
 spec = importlib.util.spec_from_file_location("replay_live", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 histories = json.loads(open(sys.argv[2]).read())
 print(json.dumps(asyncio.run(tool.replay([WorkflowHistory.from_json(k, h) for k, h in histories.items()]))))
+exit_now(0)
 """
 
 
@@ -173,3 +175,30 @@ def test_replay_live_that_cannot_list_exits_2_with_the_error(monkeypatch, capsys
     assert replay_live.main() == 2
     assert json.loads(capsys.readouterr().out) == {
         "error": "listing or fetching the running workflows failed: Failed client connect: Server connection error"}
+
+
+# The tool as the deploy starts it, with no workflow running and a stand-in for the Temporal client's native threads
+# crashing the interpreter's shutdown.
+CRASH_AT_EXIT = """
+import atexit, os, runpy, sys
+import app.temporal_control
+
+class Client:
+    async def list_workflows(self, query):
+        for execution in ():
+            yield execution
+
+async def connect_temporal():
+    atexit.register(os.abort)
+    return Client()
+
+app.temporal_control.connect_temporal = connect_temporal
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+
+
+def test_replay_lives_answer_survives_a_crash_at_interpreter_exit():
+    run = subprocess.run([sys.executable, "-c", CRASH_AT_EXIT, str(ROOT / "ops" / "replay_live.py")], cwd=ROOT,
+                         capture_output=True, text=True, timeout=600, env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert run.returncode == 0, run.stderr[-3000:]
+    assert json.loads(run.stdout) == {"replayed": [], "failed": {}, "unregistered": {}}

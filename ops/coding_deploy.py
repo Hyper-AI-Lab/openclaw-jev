@@ -37,7 +37,7 @@ from app.config import get_coding_config  # noqa: E402
 from app.db.database import AsyncSessionLocal, engine  # noqa: E402
 from app.db.models import Event, Task  # noqa: E402
 from app.production.ops_notify import notify_ops_slack  # noqa: E402
-from app.temporal_control import connect_temporal  # noqa: E402
+from app.temporal_control import connect_temporal, exit_now  # noqa: E402
 
 TASK_QUEUE = "openclaw-tasks"
 # A deploy of GitHub's main that is live needs no note, unless it changed unit files or new or tightened readiness
@@ -237,4 +237,4 @@ def stopped(spec_path: str, spec: dict, exc: BaseException, hold) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], postpone="--postpone" in sys.argv[2:]))
+    exit_now(main(sys.argv[1], postpone="--postpone" in sys.argv[2:]))

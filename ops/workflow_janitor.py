@@ -19,7 +19,7 @@ from temporalio.client import WorkflowExecutionStatus
 from app.db.database import AsyncSessionLocal, engine
 from app.db.models import Task
 from app.status import TERMINAL
-from app.temporal_control import connect_temporal
+from app.temporal_control import connect_temporal, exit_now
 
 logger = logging.getLogger("rmp.janitor")
 
@@ -94,4 +94,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_now(main())

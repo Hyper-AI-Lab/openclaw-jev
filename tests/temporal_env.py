@@ -9,6 +9,7 @@ because the SDK would run that same file. With none cached, the SDK downloads, a
 ``record`` and ``record_run`` save workflow histories as replay fixtures (tests/test_workflow_replay.py) when
 RECORD_HISTORIES names a directory, and do nothing otherwise.
 """
+import gc
 import importlib.metadata
 import json
 import os
@@ -74,14 +75,26 @@ def cached_binary(name: str) -> Optional[str]:
     return None
 
 
+def collect_unfinished_workflows() -> None:
+    """Collect the workflows an earlier test's worker left unfinished, here, where no workflow is running.
+
+    The SDK ends none of them when a worker stops. Python's garbage collector does, at any later moment, and their
+    ``finally`` blocks then run inside whichever workflow is running: an activity they start there goes into that
+    workflow's history. The live worker is safe: it cancels a workflow before it drops it, and its stop ends the
+    process."""
+    gc.collect()
+
+
 async def time_skipping() -> WorkflowEnvironment:
     """Temporal's time-skipping test server."""
+    collect_unfinished_workflows()
     return await WorkflowEnvironment.start_time_skipping(
         identity=IDENTITY, test_server_existing_path=cached_binary(f"temporal-test-server-sdk-python-{VERSION}"))
 
 
 async def local() -> WorkflowEnvironment:
     """Temporal's dev server, a full server without time skipping."""
+    collect_unfinished_workflows()
     return await WorkflowEnvironment.start_local(
         identity=IDENTITY, dev_server_existing_path=cached_binary(f"temporal-sdk-python-{VERSION}"))
 

@@ -3,6 +3,9 @@ ended through it."""
 import ast
 import asyncio
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -322,3 +325,68 @@ def test_client_connect_appears_twice():
             continue  # a file that does not parse
         found += [str(path.relative_to(REPO))] * len(_client_connects(tree))
     assert found == ["app/temporal_control.py", "ops/temporal_healthcheck.py"]
+
+
+ENDS = """
+import atexit, logging, os, sys
+from app.temporal_control import exit_now
+class Handler(logging.Handler):
+    def flush(self):
+        os.write(2, b"the log, ")
+handler = Handler()
+atexit.register(os.abort)
+print("the answer")
+sys.stderr.write("the errors")
+exit_now(3)
+"""
+
+
+def test_exit_now_writes_the_output_and_skips_the_interpreters_shutdown():
+    run = subprocess.run([sys.executable, "-c", ENDS], cwd=REPO, capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "PYTHONPATH": str(REPO)})
+    assert (run.returncode, run.stdout) == (3, "the answer\n"), run.stderr
+    assert run.stderr.endswith("the log, the errors")
+
+
+def _runs_as_a_program(tree: ast.AST) -> bool:
+    return any(isinstance(node, ast.If) and "'__main__'" in ast.dump(node.test) for node in ast.walk(tree))
+
+
+def _imports_temporal(tree: ast.AST) -> bool:
+    """Any import of the SDK or of app.temporal_control, under whatever name and wherever in the file."""
+    names = [f"{node.module}.{alias.name}." if isinstance(node, ast.ImportFrom) else f"{alias.name}."
+             for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names]
+    return any(name.startswith(("temporalio.", "app.temporal_control.")) for name in names)
+
+
+def _leaves_at_once(tree: ast.AST) -> bool:
+    """It calls exit_now or os._exit, with a status it worked out: a fixed one would hide a failure."""
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    return any(getattr(call.func, "id", getattr(call.func, "attr", None)) in ("exit_now", "_exit")
+               and not any(isinstance(status, ast.Constant) for status in [*call.args, *(k.value for k in call.keywords)])
+               for call in calls)
+
+
+def test_every_tool_with_a_temporal_client_ends_without_the_interpreters_shutdown():
+    """The client's threads can crash that shutdown after the tool's work is done, and its caller or systemd then takes
+    the tool for failed. The API is a service: it stops on a signal, which never reaches that shutdown."""
+    tools = {str(path.relative_to(REPO)): tree for folder in ("app", "ops") for path in sorted((REPO / folder).rglob("*.py"))
+             for tree in [ast.parse(path.read_text(encoding="utf-8"))]
+             if (path.parent == REPO / "ops" or _runs_as_a_program(tree)) and _imports_temporal(tree)}
+    tools.pop("app/api/server.py")
+    assert set(tools) >= {"app/production/canary_sentinel.py", "ops/coding_deploy.py", "ops/replay_live.py",
+                          "ops/temporal_healthcheck.py", "ops/temporal_purge_running.py", "ops/workflow_janitor.py"}
+    assert [name for name, tree in tools.items() if not _leaves_at_once(tree)] == []
+
+
+@pytest.mark.parametrize("tool", [
+    "from app.temporal_control import connect_temporal as connect\nif __name__ == '__main__':\n    main()",
+    "import app.temporal_control as control\nif __name__ == '__main__':\n    main()",
+    "from app import temporal_control\nif __name__ == '__main__':\n    main()",
+    "def main():\n    from temporalio.worker import Replayer\nif __name__ == '__main__':\n    main()  # no exit_now(",
+    "from app.temporal_control import connect_temporal, exit_now\nif __name__ == '__main__':\n    main()\n    exit_now(0)",
+    "from app.temporal_control import connect_temporal, exit_now\nif __name__ == '__main__':\n    main()\n    exit_now(code=0)",
+], ids=["alias", "module-alias", "from-the-package", "inside-a-function", "a-fixed-status", "a-fixed-status-by-name"])
+def test_the_rule_catches_a_later_tool_however_it_is_written(tool):
+    tree = ast.parse(tool)
+    assert _runs_as_a_program(tree) and _imports_temporal(tree) and not _leaves_at_once(tree)
